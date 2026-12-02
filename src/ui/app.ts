@@ -1,0 +1,883 @@
+import {
+  App,
+  applyDocumentTheme,
+  applyHostStyleVariables,
+} from "@modelcontextprotocol/ext-apps";
+import { z } from "zod";
+import type {
+  CategoryId,
+  ContextAnalysis,
+  ContextHogItem,
+  ConversationSummary,
+} from "../analyzer.js";
+
+interface Payload {
+  analysis: ContextAnalysis | null;
+  conversations: ConversationSummary[];
+  error?: string;
+}
+
+const state = {
+  analysis: null as ContextAnalysis | null,
+  conversations: [] as ConversationSummary[],
+  error: null as string | null,
+  loading: true,
+  followLatest: true,
+  selectedId: "latest",
+  windowOverride: 0, // 0 = auto
+  gridMode: "window" as "window" | "active",
+  categoryFilter: "all" as "all" | Exclude<CategoryId, "system">,
+  liveEnabled: true,
+  expandedAll: false,
+  showChart: false,
+  expandedSteps: new Set<string>(),
+  inFlight: false,
+  canMessage: false,
+  canUpdateContext: false,
+  toast: null as string | null,
+  lastRenderSig: "",
+  selectOpen: false,
+};
+
+const app = new App({ name: "Context Inspector", version: "1.0.0" }, {});
+
+// Crisp Claude-style terminal glyphs as inline SVGs
+function svgFilledGlyph(color: string): string {
+  return `<svg viewBox="0 0 12 12" fill="none"><ellipse cx="6" cy="3.2" rx="4.2" ry="1.7" fill="${color}"/><path d="M1.8 3.2v5.4c0 .95 1.88 1.7 4.2 1.7s4.2-.75 4.2-1.7V3.2" fill="${color}" fill-opacity="0.82"/><path d="M1.8 5.9c0 .95 1.88 1.7 4.2 1.7s4.2-.75 4.2-1.7" stroke="#0e1116" stroke-width="0.9" stroke-opacity="0.55"/></svg>`;
+}
+
+function svgFreeGlyph(color = "currentColor", opacity = 0.34): string {
+  return `<svg viewBox="0 0 12 12" fill="none" stroke="${color}" stroke-opacity="${opacity}" stroke-width="1.2" stroke-linecap="round"><path d="M2 4.3V2.5a.5.5 0 0 1 .5-.5h1.8M7.7 2h1.8a.5.5 0 0 1 .5.5v1.8M10 7.7v1.8a.5.5 0 0 1-.5.5H7.7M4.3 10H2.5a.5.5 0 0 1-.5-.5V7.7"/></svg>`;
+}
+
+function svgBufferGlyph(color = "currentColor", opacity = 0.55): string {
+  return `<svg viewBox="0 0 12 12" fill="none" stroke="${color}" stroke-opacity="${opacity}" stroke-width="1.15" stroke-linecap="round"><rect x="2" y="2" width="8" height="8" rx="1.2"/><path d="M3.6 3.6l4.8 4.8M8.4 3.6L3.6 8.4"/></svg>`;
+}
+
+function esc(s: string | undefined | null): string {
+  if (!s) return "";
+  return s
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function fmtTokens(n: number): string {
+  if (n >= 1_000_000) {
+    const m = n / 1_000_000;
+    return Number.isInteger(m) ? `${m}m` : `${m.toFixed(2)}m`;
+  }
+  if (n >= 1_000) {
+    const k = n / 1_000;
+    return k >= 100 ? `${k.toFixed(0)}k` : `${k.toFixed(1)}k`;
+  }
+  return String(Math.round(n));
+}
+
+function fmtRelTime(iso: string): string {
+  const diffSec = Math.max(0, Math.floor((Date.now() - Date.parse(iso)) / 1000));
+  if (diffSec < 10) return "now";
+  if (diffSec < 60) return `${diffSec}s`;
+  const m = Math.floor(diffSec / 60);
+  if (m < 60) return `${m}m`;
+  const h = Math.floor(m / 60);
+  if (h < 24) return `${h}h`;
+  return `${Math.floor(h / 24)}d`;
+}
+
+function prettifyModelName(model: string): string {
+  if (!model || model === "unknown") return "Antigravity Model";
+  return model
+    .split("-")
+    .map((part) => (part ? part[0].toUpperCase() + part.slice(1) : part))
+    .join(" ");
+}
+
+function toFileUri(filePath: string): string {
+  const normalized = filePath.replace(/\\/g, "/");
+  if (/^[a-zA-Z]:\//.test(normalized)) {
+    return `file:///${encodeURI(normalized)}`;
+  }
+  if (normalized.startsWith("/")) {
+    return `file://${encodeURI(normalized)}`;
+  }
+  return `file:///${encodeURI(normalized)}`;
+}
+
+function buildTextReport(a: ContextAnalysis): string {
+  const lines = [
+    `> /context — ${a.title}`,
+    `${a.model} · ${fmtTokens(a.totalContext)}/${fmtTokens(a.contextWindow)} tokens (${a.utilizationPct.toFixed(1)}%) · cache ${(a.cacheHitRate * 100).toFixed(0)}%`,
+    ...a.categories
+      .filter((c) => c.tokens > 0)
+      .map((c) => `  ${c.label}: ${fmtTokens(c.tokens)} tokens (${c.pctOfWindow.toFixed(1)}%)`),
+  ];
+  if (a.topHogs.length > 0) {
+    lines.push("Top context hogs:");
+    for (const h of a.topHogs.slice(0, 5)) {
+      lines.push(`  [${h.toolName || h.category}] ${h.label}: ~${fmtTokens(h.tokens)}`);
+    }
+  }
+  return lines.join("\n");
+}
+
+function isInteractingWithSelect(): boolean {
+  if (state.selectOpen) return true;
+  const active = document.activeElement;
+  return Boolean(active && active.tagName === "SELECT");
+}
+
+function computeSignature(payload: Payload): string {
+  const a = payload.analysis;
+  const topConv = payload.conversations[0];
+  return [
+    a?.conversationId ?? "",
+    a?.updatedAt ?? "",
+    a?.totalContext ?? 0,
+    a?.stepCount ?? 0,
+    a?.contextWindow ?? 0,
+    payload.conversations.length,
+    topConv?.id ?? "",
+    topConv?.updatedAtMs ?? 0,
+    payload.error ?? "",
+  ].join("|");
+}
+
+function showToast(msg: string) {
+  state.toast = msg;
+  renderContent();
+  setTimeout(() => {
+    if (state.toast === msg) {
+      state.toast = null;
+      renderContent();
+    }
+  }, 2400);
+}
+
+function applyPayload(payload: Payload | undefined, isBackgroundPoll = false) {
+  state.loading = false;
+  if (!payload) return;
+
+  const sig = computeSignature(payload);
+  if (isBackgroundPoll && sig === state.lastRenderSig) {
+    return;
+  }
+  state.lastRenderSig = sig;
+
+  if (Array.isArray(payload.conversations)) {
+    state.conversations = payload.conversations;
+  }
+  state.analysis = payload.analysis ?? null;
+  state.error = payload.error ?? null;
+
+  renderShellIfNeeded();
+  updateTopbarControls();
+  renderRecentStrip();
+  renderContent();
+}
+
+async function fetchContext(silent = false) {
+  if (state.inFlight) return;
+  if (silent && isInteractingWithSelect()) return;
+
+  state.inFlight = true;
+  if (!silent) {
+    state.loading = !state.analysis;
+    renderContent();
+  }
+  try {
+    const args: Record<string, unknown> = {};
+    if (!state.followLatest && state.selectedId !== "latest") {
+      args.conversationId = state.selectedId;
+    }
+    if (state.windowOverride > 0) {
+      args.windowOverride = state.windowOverride;
+    }
+    const res = await app.callServerTool({
+      name: "app_get_context",
+      arguments: args,
+    });
+    const sc = res.structuredContent as unknown as Payload | undefined;
+    if (sc) {
+      applyPayload(sc, silent);
+    }
+  } catch (err) {
+    if (!silent) {
+      state.error = err instanceof Error ? err.message : String(err);
+      state.loading = false;
+      renderContent();
+    }
+  } finally {
+    state.inFlight = false;
+  }
+}
+
+async function openFileInAntigravity(filePath: string) {
+  try {
+    const req = {
+      method: "com.google.antigravity/toggle-aux-pane",
+      params: { tabType: "fileView", uri: toFileUri(filePath) },
+    } as unknown as Parameters<typeof app.request>[0];
+    const result = await app.request(
+      req,
+      z.object({ isError: z.boolean().optional() }).passthrough()
+    );
+    if (result?.isError) {
+      showToast("Could not open file in side pane");
+    }
+  } catch {
+    showToast("File preview unavailable on this view");
+  }
+}
+
+function renderShellIfNeeded() {
+  const root = document.getElementById("root");
+  if (!root || document.getElementById("content-stack")) return;
+
+  root.innerHTML = `
+    <div id="recent-strip" class="recent-strip"></div>
+    <div class="topbar">
+      <select id="conv-select" class="conv-select" title="Select conversation"></select>
+      <select id="window-select" class="window-select" title="Context window">
+        <option value="0">auto</option>
+        <option value="128000">128k</option>
+        <option value="200000">200k</option>
+        <option value="1000000">1m</option>
+      </select>
+      <button id="btn-live" class="btn active" title="Auto-refresh every 3s">
+        <span class="live-dot"></span>live
+      </button>
+      <button id="btn-refresh" class="btn" title="Refresh now">↻</button>
+    </div>
+    <div id="content-stack"></div>
+  `;
+
+  const convSelect = document.getElementById("conv-select") as HTMLSelectElement | null;
+  if (convSelect) {
+    convSelect.onmousedown = () => {
+      state.selectOpen = true;
+    };
+    convSelect.onfocus = () => {
+      state.selectOpen = true;
+    };
+    convSelect.onblur = () => {
+      state.selectOpen = false;
+    };
+    convSelect.onchange = () => {
+      state.selectOpen = false;
+      convSelect.blur();
+      if (convSelect.value === "latest") {
+        state.followLatest = true;
+        state.selectedId = "latest";
+      } else {
+        state.followLatest = false;
+        state.selectedId = convSelect.value;
+      }
+      state.expandedSteps.clear();
+      state.lastRenderSig = "";
+      renderRecentStrip();
+      fetchContext(false);
+    };
+  }
+
+  const winSelect = document.getElementById("window-select") as HTMLSelectElement | null;
+  if (winSelect) {
+    winSelect.onmousedown = () => {
+      state.selectOpen = true;
+    };
+    winSelect.onfocus = () => {
+      state.selectOpen = true;
+    };
+    winSelect.onblur = () => {
+      state.selectOpen = false;
+    };
+    winSelect.onchange = () => {
+      state.selectOpen = false;
+      winSelect.blur();
+      state.windowOverride = Number(winSelect.value) || 0;
+      state.lastRenderSig = "";
+      fetchContext(false);
+    };
+  }
+
+  const btnLive = document.getElementById("btn-live");
+  if (btnLive) {
+    btnLive.onclick = () => {
+      state.liveEnabled = !state.liveEnabled;
+      btnLive.classList.toggle("active", state.liveEnabled);
+      if (state.liveEnabled) fetchContext(true);
+    };
+  }
+
+  const btnRefresh = document.getElementById("btn-refresh");
+  if (btnRefresh) {
+    btnRefresh.onclick = () => {
+      state.lastRenderSig = "";
+      fetchContext(false);
+    };
+  }
+}
+
+function updateTopbarControls() {
+  const btnLive = document.getElementById("btn-live");
+  if (btnLive) {
+    btnLive.classList.toggle("active", state.liveEnabled);
+  }
+
+  const winSelect = document.getElementById("window-select") as HTMLSelectElement | null;
+  if (winSelect && !isInteractingWithSelect()) {
+    winSelect.value = String(state.windowOverride);
+  }
+
+  const convSelect = document.getElementById("conv-select") as HTMLSelectElement | null;
+  if (!convSelect || isInteractingWithSelect()) return;
+
+  const targetVal = state.followLatest ? "latest" : state.selectedId;
+  const optionsHtml = [
+    `<option value="latest">● auto-follow latest</option>`,
+    ...state.conversations.map((c) => {
+      const label = `${c.title} (${fmtTokens(c.totalContext)} · ${fmtRelTime(c.updatedAt)})`;
+      return `<option value="${esc(c.id)}">${esc(label)}</option>`;
+    }),
+  ].join("");
+
+  convSelect.innerHTML = optionsHtml;
+  convSelect.value = targetVal;
+}
+
+function renderRecentStrip() {
+  const strip = document.getElementById("recent-strip");
+  if (!strip) return;
+
+  const recent = state.conversations.slice(0, 5);
+  if (recent.length === 0) {
+    strip.innerHTML = "";
+    return;
+  }
+
+  const activeId =
+    state.analysis?.conversationId ?? (state.followLatest ? recent[0].id : state.selectedId);
+
+  strip.innerHTML = `
+    <div class="recent-strip-header">
+      <span>recent conversations</span>
+      <span>${state.followLatest ? "auto-follow" : "pinned"}</span>
+    </div>
+    <div class="recent-chips">
+      ${recent
+        .map((c, idx) => {
+          const isActive = c.id === activeId;
+          return `
+            <button class="recent-chip${isActive ? " active" : ""}" data-recent-id="${esc(c.id)}" data-is-first="${idx === 0 ? "1" : "0"}" title="${esc(c.title)}">
+              <span class="recent-chip-title">${idx === 0 ? "● " : ""}${esc(c.title)}</span>
+              <span class="recent-chip-meta">
+                <span>${fmtTokens(c.totalContext)}</span>
+                <span>${fmtRelTime(c.updatedAt)}</span>
+              </span>
+            </button>
+          `;
+        })
+        .join("")}
+    </div>
+  `;
+
+  strip.querySelectorAll<HTMLButtonElement>("[data-recent-id]").forEach((btn) => {
+    btn.onclick = () => {
+      const id = btn.dataset.recentId;
+      if (!id) return;
+      if (btn.dataset.isFirst === "1") {
+        state.followLatest = true;
+        state.selectedId = "latest";
+      } else {
+        state.followLatest = false;
+        state.selectedId = id;
+      }
+      state.expandedSteps.clear();
+      state.lastRenderSig = "";
+      updateTopbarControls();
+      renderRecentStrip();
+      fetchContext(false);
+    };
+  });
+}
+
+function renderGlyphGrid(a: ContextAnalysis): string {
+  const TOTAL = 200; // 20 cols x 10 rows (exact Claude /context grid!)
+  const cells: Array<{ html: string; title: string }> = [];
+
+  if (state.gridMode === "window") {
+    const bufferCells = Math.max(
+      1,
+      Math.round((a.autocompactBufferTokens / a.contextWindow) * TOTAL)
+    );
+    const usableCells = TOTAL - bufferCells;
+
+    for (const c of a.categories) {
+      if (c.tokens <= 0) continue;
+      const exact = (c.tokens / a.contextWindow) * TOTAL;
+      const count = exact > 0 && exact < 0.5 ? 1 : Math.round(exact);
+      for (let i = 0; i < count && cells.length < usableCells; i++) {
+        cells.push({
+          html: svgFilledGlyph(c.color),
+          title: `${c.label}: ${fmtTokens(c.tokens)} tokens (${c.pctOfWindow.toFixed(1)}%)`,
+        });
+      }
+    }
+
+    while (cells.length < usableCells) {
+      cells.push({
+        html: svgFreeGlyph(),
+        title: `Free space: ${fmtTokens(a.freeTokens)} (${((a.freeTokens / a.contextWindow) * 100).toFixed(1)}%)`,
+      });
+    }
+
+    for (let i = 0; i < bufferCells && cells.length < TOTAL; i++) {
+      cells.push({
+        html: svgBufferGlyph(),
+        title: `Autocompact buffer: ${fmtTokens(a.autocompactBufferTokens)} tokens (3.3%)`,
+      });
+    }
+  } else {
+    for (const c of a.categories) {
+      if (c.tokens <= 0) continue;
+      const count = Math.max(1, Math.round((c.pctOfContext / 100) * TOTAL));
+      for (let i = 0; i < count && cells.length < TOTAL; i++) {
+        cells.push({
+          html: svgFilledGlyph(c.color),
+          title: `${c.label}: ${fmtTokens(c.tokens)} tokens (${c.pctOfContext.toFixed(1)}% of active)`,
+        });
+      }
+    }
+    const fallback = a.categories.find((c) => c.tokens > 0);
+    while (cells.length < TOTAL) {
+      cells.push({
+        html: fallback ? svgFilledGlyph(fallback.color) : svgFreeGlyph(),
+        title: fallback ? fallback.label : "Empty",
+      });
+    }
+  }
+
+  return `<div class="glyph-grid">${cells
+    .slice(0, TOTAL)
+    .map((c) => `<span class="g-cell" title="${esc(c.title)}">${c.html}</span>`)
+    .join("")}</div>`;
+}
+
+function renderMiniChart(a: ContextAnalysis): string {
+  if (a.turns.length === 0) return "";
+  const W = 460;
+  const H = 92;
+  const padL = 36;
+  const padR = 6;
+  const padT = 8;
+  const padB = 16;
+  const plotW = W - padL - padR;
+  const plotH = H - padT - padB;
+
+  const maxCtx = Math.max(...a.turns.map((t) => t.totalContext), 1000);
+  const niceMax = Math.ceil(maxCtx / 1000) * 1000;
+  const n = a.turns.length;
+  const gap = n > 24 ? 1 : 2;
+  const barW = Math.max(3, (plotW - gap * (n - 1)) / n);
+
+  const gridLines = [0, 0.5, 1]
+    .map((f) => {
+      const y = padT + plotH * (1 - f);
+      return `
+        <line x1="${padL}" y1="${y.toFixed(1)}" x2="${W - padR}" y2="${y.toFixed(1)}" stroke="currentColor" stroke-opacity="0.1" stroke-dasharray="2,3"/>
+        <text x="${padL - 4}" y="${(y + 3).toFixed(1)}" text-anchor="end" font-size="8.5" fill="currentColor" fill-opacity="0.5">${fmtTokens(Math.round(niceMax * f))}</text>
+      `;
+    })
+    .join("");
+
+  const bars = a.turns
+    .map((t, idx) => {
+      const x = padL + idx * (barW + gap);
+      const totalH = (t.totalContext / niceMax) * plotH;
+      const cacheH = (t.cacheRead / niceMax) * plotH;
+      const freshH = Math.max(0, totalH - cacheH);
+      const yCache = padT + plotH - cacheH;
+      const yFresh = yCache - freshH;
+      const sign = t.delta >= 0 ? "+" : "";
+      const tip = `T${t.turn}: ${fmtTokens(t.totalContext)} (${sign}${fmtTokens(t.delta)}) · cache ${(t.cacheHitRate * 100).toFixed(0)}%`;
+      return `
+        <g class="chart-bar-group" data-tip="${esc(tip)}">
+          <rect x="${x.toFixed(1)}" y="${padT}" width="${barW.toFixed(1)}" height="${plotH}" fill="transparent"/>
+          ${cacheH > 0 ? `<rect x="${x.toFixed(1)}" y="${yCache.toFixed(1)}" width="${barW.toFixed(1)}" height="${cacheH.toFixed(1)}" rx="1" fill="#60a5fa" fill-opacity="0.65"/>` : ""}
+          ${freshH > 0 ? `<rect x="${x.toFixed(1)}" y="${yFresh.toFixed(1)}" width="${barW.toFixed(1)}" height="${freshH.toFixed(1)}" rx="1" fill="#4ade80" fill-opacity="0.85"/>` : ""}
+        </g>
+      `;
+    })
+    .join("");
+
+  return `
+    <div class="chart-box">
+      <svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">
+        ${gridLines}
+        ${bars}
+        <text x="${padL}" y="${H - 3}" font-size="8.5" fill="currentColor" fill-opacity="0.5">T1</text>
+        ${n > 1 ? `<text x="${W - padR}" y="${H - 3}" text-anchor="end" font-size="8.5" fill="currentColor" fill-opacity="0.5">T${n}</text>` : ""}
+      </svg>
+      <div id="chart-tip" class="chart-tip"></div>
+    </div>
+  `;
+}
+
+function renderHogRow(h: ContextHogItem, idx: number): string {
+  const key = `${h.stepIndex}-${h.category}-${idx}`;
+  const expanded = state.expandedSteps.has(key);
+  const tag = h.toolName || h.category;
+  return `
+    <div class="hog-row${expanded ? " expanded" : ""}" data-hog-key="${esc(key)}">
+      <div class="hog-line">
+        <span class="tree-branch">└</span>
+        <span class="hog-tag">[${esc(tag)}]</span>
+        <span class="hog-name" title="${esc(h.detail || h.label)}">${esc(h.label)}</span>
+        <span class="hog-tok">~${fmtTokens(h.tokens)} (${h.pctOfContext.toFixed(1)}%)</span>
+      </div>
+      <div class="hog-preview">
+        <pre>${esc(h.preview)}</pre>
+        ${
+          h.filePath
+            ? `<div class="hog-actions"><button class="btn" data-open-file="${esc(h.filePath)}">open file</button></div>`
+            : ""
+        }
+      </div>
+    </div>
+  `;
+}
+
+function renderContent() {
+  renderShellIfNeeded();
+  const container = document.getElementById("content-stack");
+  if (!container) return;
+
+  if (state.loading && !state.analysis) {
+    container.innerHTML = `<div class="status-banner">Reading transcript…</div>`;
+    return;
+  }
+
+  if (state.error && !state.analysis) {
+    container.innerHTML = `<div class="status-banner error">${esc(state.error)}</div>`;
+    return;
+  }
+
+  const a = state.analysis;
+  if (!a) {
+    container.innerHTML = `<div class="status-banner">No Antigravity conversation transcripts found yet.</div>`;
+    return;
+  }
+
+  const pctClass =
+    a.utilizationPct >= 80 ? "pct-danger" : a.utilizationPct >= 60 ? "pct-warn" : "";
+  const freePct = (a.freeTokens / a.contextWindow) * 100;
+  const bufPct = (a.autocompactBufferTokens / a.contextWindow) * 100;
+
+  const filteredHogs =
+    state.categoryFilter === "all"
+      ? a.topHogs
+      : a.topHogs.filter((h) => h.category === state.categoryFilter);
+  const visibleHogs = state.expandedAll ? filteredHogs.slice(0, 20) : filteredHogs.slice(0, 5);
+
+  const filterButtons: Array<{ id: "all" | Exclude<CategoryId, "system">; label: string }> = [
+    { id: "all", label: "all" },
+    { id: "tool_outputs", label: "tool outputs" },
+    { id: "tool_calls", label: "tool args" },
+    { id: "user", label: "user" },
+    { id: "assistant", label: "assistant" },
+    { id: "thinking", label: "thinking" },
+  ];
+
+  container.innerHTML = `
+    <div class="term-panel">
+      <div class="cmd-header">
+        <div class="cmd-line">
+          <span><span class="cmd-prompt">&gt;</span> /context</span>
+          <span class="mode-switch" title="Switch 200-cell grid scale">
+            grid:
+            <button data-grid-mode="window" class="${state.gridMode === "window" ? "active" : ""}">window</button>/
+            <button data-grid-mode="active" class="${state.gridMode === "active" ? "active" : ""}">active</button>
+          </span>
+        </div>
+        <div class="cmd-sub"><span class="tree-branch">└</span>Context Usage</div>
+      </div>
+
+      <div class="hero-split">
+        ${renderGlyphGrid(a)}
+
+        <div class="hero-legend">
+          <div class="model-name">${esc(prettifyModelName(a.model))}</div>
+          <div class="model-id">${esc(a.model)}</div>
+          <div class="token-total">
+            ${fmtTokens(a.totalContext)}/${fmtTokens(a.contextWindow)} tokens
+            <span class="${pctClass}">(${a.utilizationPct.toFixed(1)}%)</span>
+          </div>
+
+          <div class="cat-heading">Estimated usage by category</div>
+          ${a.categories
+            .map((c) => {
+              const pct = state.gridMode === "window" ? c.pctOfWindow : c.pctOfContext;
+              const isSel = c.id !== "system" && state.categoryFilter === c.id;
+              return `
+                <div class="cat-line${isSel ? " selected" : ""}" data-cat-filter="${c.id}" title="Click to filter hogs">
+                  <span class="cat-glyph">${svgFilledGlyph(c.color)}</span>
+                  <span class="cat-label" style="color:${c.color}">${esc(c.label)}:</span>
+                  <span class="cat-val">${fmtTokens(c.tokens)} tokens</span>
+                  <span class="cat-pct">(${pct.toFixed(1)}%)</span>
+                </div>
+              `;
+            })
+            .join("")}
+
+          <div class="cat-line indent-out" style="cursor:default">
+            <span class="cat-glyph">${svgFreeGlyph("var(--free-color)", 0.9)}</span>
+            <span class="cat-label" style="color:var(--free-color)">Free space:</span>
+            <span class="cat-val">${fmtTokens(a.freeTokens)}</span>
+            <span class="cat-pct">(${freePct.toFixed(1)}%)</span>
+          </div>
+          <div class="cat-line indent-out" style="cursor:default">
+            <span class="cat-glyph">${svgBufferGlyph("var(--buffer-color)", 0.9)}</span>
+            <span class="cat-label" style="color:var(--buffer-color)">Autocompact buffer:</span>
+            <span class="cat-val">${fmtTokens(a.autocompactBufferTokens)} tokens</span>
+            <span class="cat-pct">(${bufPct.toFixed(1)}%)</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="term-section">
+        <div class="term-section-title">
+          Auto-compact window: ${fmtTokens(a.contextWindow)} tokens
+          <span class="term-muted">· cache hit ${(a.cacheHitRate * 100).toFixed(0)}% · ${a.turnCount} turns · out ${fmtTokens(a.totalOutputTokens)}</span>
+        </div>
+      </div>
+
+      <div class="term-section">
+        <div class="term-section-title">MCP tools <span class="term-muted">· /mcp (loaded on-demand)</span></div>
+        <div class="term-subline"><span class="tree-branch">└</span>${a.envStats.mcpToolCount} tools · ${a.envStats.mcpServerCount} servers</div>
+      </div>
+
+      <div class="term-section">
+        <div class="term-section-title">Memory &amp; rules <span class="term-muted">· /memory</span></div>
+        <div class="term-subline">
+          <span class="tree-branch">└</span>${a.envStats.memoryFileCount} ${a.envStats.memoryFileCount === 1 ? "file" : "files"} · ${fmtTokens(a.envStats.memoryTokens)} tokens
+        </div>
+      </div>
+
+      <div class="term-section">
+        <div class="term-section-title">Skills <span class="term-muted">· /skills</span></div>
+        <div class="term-subline"><span class="tree-branch">└</span>${a.envStats.skillCount} skills · ~${fmtTokens(a.envStats.skillIndexTokens)} index tokens</div>
+      </div>
+
+      <div class="term-section">
+        <div class="term-section-title">
+          Top context hogs
+          <span class="term-muted">· ${filteredHogs.length} items${state.categoryFilter !== "all" ? ` (${state.categoryFilter})` : ""}</span>
+        </div>
+        ${
+          state.expandedAll
+            ? `<div class="filter-row">${filterButtons
+                .map(
+                  (fb) =>
+                    `<button class="filter-btn${state.categoryFilter === fb.id ? " active" : ""}" data-filter-pill="${fb.id}">${fb.label}</button>`
+                )
+                .join("")}</div>`
+            : ""
+        }
+        <div class="hog-tree">
+          ${
+            visibleHogs.length > 0
+              ? visibleHogs.map((h, i) => renderHogRow(h, i)).join("")
+              : `<div class="term-subline"><span class="tree-branch">└</span>no items in this category</div>`
+          }
+        </div>
+      </div>
+
+      ${
+        state.showChart
+          ? `<div class="term-section">
+              <div class="term-section-title">Growth timeline <span class="term-muted">· hover bars for delta</span></div>
+              ${renderMiniChart(a)}
+            </div>`
+          : ""
+      }
+
+      <div class="footer-bar">
+        <div style="display:flex;gap:12px;flex-wrap:wrap;align-items:center">
+          <button id="btn-expand-all" class="btn-link">${
+            state.expandedAll ? "/context compact" : "/context all to expand"
+          }</button>
+          <button id="btn-toggle-chart" class="btn-link">${
+            state.showChart ? "hide timeline" : "show timeline"
+          }</button>
+          ${state.toast ? `<span class="term-muted">${esc(state.toast)}</span>` : ""}
+        </div>
+        <div style="display:flex;gap:6px">
+          ${state.canUpdateContext ? `<button id="btn-attach" class="btn">attach</button>` : ""}
+          ${state.canMessage ? `<button id="btn-send" class="btn">send</button>` : ""}
+        </div>
+      </div>
+    </div>
+  `;
+
+  wireContentEvents();
+}
+
+function wireContentEvents() {
+  document.querySelectorAll<HTMLButtonElement>("[data-grid-mode]").forEach((btn) => {
+    btn.onclick = () => {
+      state.gridMode = btn.dataset.gridMode === "active" ? "active" : "window";
+      renderContent();
+    };
+  });
+
+  document.querySelectorAll<HTMLElement>("[data-cat-filter]").forEach((row) => {
+    row.onclick = () => {
+      const cat = row.dataset.catFilter as CategoryId;
+      if (cat === "system") {
+        state.categoryFilter = "all";
+      } else {
+        state.categoryFilter = state.categoryFilter === cat ? "all" : cat;
+        state.expandedAll = true;
+      }
+      renderContent();
+    };
+  });
+
+  document.querySelectorAll<HTMLButtonElement>("[data-filter-pill]").forEach((btn) => {
+    btn.onclick = () => {
+      state.categoryFilter = btn.dataset.filterPill as typeof state.categoryFilter;
+      renderContent();
+    };
+  });
+
+  document.querySelectorAll<HTMLElement>(".hog-line").forEach((line) => {
+    line.onclick = () => {
+      const row = line.closest<HTMLElement>(".hog-row");
+      const key = row?.dataset.hogKey;
+      if (!key) return;
+      if (state.expandedSteps.has(key)) state.expandedSteps.delete(key);
+      else state.expandedSteps.add(key);
+      row.classList.toggle("expanded");
+    };
+  });
+
+  document.querySelectorAll<HTMLButtonElement>("[data-open-file]").forEach((btn) => {
+    btn.onclick = (ev) => {
+      ev.stopPropagation();
+      const fp = btn.dataset.openFile;
+      if (fp) openFileInAntigravity(fp);
+    };
+  });
+
+  const btnExpand = document.getElementById("btn-expand-all");
+  if (btnExpand) {
+    btnExpand.onclick = () => {
+      state.expandedAll = !state.expandedAll;
+      renderContent();
+    };
+  }
+
+  const btnChart = document.getElementById("btn-toggle-chart");
+  if (btnChart) {
+    btnChart.onclick = () => {
+      state.showChart = !state.showChart;
+      renderContent();
+    };
+  }
+
+  const tip = document.getElementById("chart-tip");
+  if (tip) {
+    document.querySelectorAll<SVGGElement>(".chart-bar-group").forEach((g) => {
+      g.onmouseenter = () => {
+        tip.textContent = g.dataset.tip || "";
+        tip.classList.add("visible");
+      };
+      g.onmouseleave = () => {
+        tip.classList.remove("visible");
+      };
+    });
+  }
+
+  const btnAttach = document.getElementById("btn-attach");
+  if (btnAttach && state.analysis) {
+    btnAttach.onclick = async () => {
+      if (!state.analysis) return;
+      try {
+        await app.updateModelContext({
+          content: [{ type: "text", text: buildTextReport(state.analysis) }],
+        });
+        showToast("attached to next message");
+      } catch {
+        showToast("attach failed");
+      }
+    };
+  }
+
+  const btnSend = document.getElementById("btn-send");
+  if (btnSend && state.analysis) {
+    btnSend.onclick = async () => {
+      if (!state.analysis) return;
+      try {
+        await app.sendMessage({
+          role: "user",
+          content: [{ type: "text", text: buildTextReport(state.analysis) }],
+        });
+        showToast("sent to chat");
+      } catch {
+        showToast("send failed");
+      }
+    };
+  }
+}
+
+app.ontoolinput = () => {
+  state.loading = !state.analysis;
+  renderContent();
+};
+
+app.ontoolresult = (result) => {
+  const sc = result.structuredContent as unknown as Payload | undefined;
+  applyPayload(sc, false);
+};
+
+app.ontoolcancelled = () => {
+  state.loading = false;
+  renderContent();
+};
+
+app.onhostcontextchanged = (ctx) => {
+  if (ctx.theme) applyDocumentTheme(ctx.theme);
+  if (ctx.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
+};
+
+async function init() {
+  renderShellIfNeeded();
+  await app.connect();
+  const ctx = app.getHostContext();
+  if (ctx?.theme) applyDocumentTheme(ctx.theme);
+  if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
+
+  const caps = app.getHostCapabilities() as Record<string, unknown> | undefined;
+  state.canMessage = Boolean(caps?.message);
+  state.canUpdateContext = Boolean(caps?.updateModelContext);
+
+  setTimeout(() => {
+    if (!state.analysis && !state.inFlight) {
+      fetchContext(false);
+    }
+  }, 400);
+
+  setInterval(() => {
+    if (state.liveEnabled && !document.hidden) {
+      fetchContext(true);
+    }
+  }, 3000);
+}
+
+init().catch((err) => {
+  state.error = err instanceof Error ? err.message : String(err);
+  state.loading = false;
+  renderContent();
+});

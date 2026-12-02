@@ -1,0 +1,12 @@
+{
+  "name": "context-inspector",
+  "displayName": "Context Inspector",
+  "version": "1.0.0",
+  "description": "Live Claude-style context window inspector for Antigravity conversations: exact token usage, cache hit rate, category breakdown, growth chart, and top context hogs.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Open the Context Inspector panel for this conversation",
+    "What are the biggest context hogs in my current session?",
+    "Show my exact token usage and cache hit rate"
+  ]
+}
