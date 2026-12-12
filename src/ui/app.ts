@@ -17,6 +17,22 @@ interface Payload {
   error?: string;
 }
 
+function loadSavedLabelMode(): "prompt" | "time" {
+  try {
+    return localStorage.getItem("ctx-inspector-label-mode") === "time" ? "time" : "prompt";
+  } catch {
+    return "prompt";
+  }
+}
+
+function saveLabelMode(mode: "prompt" | "time") {
+  try {
+    localStorage.setItem("ctx-inspector-label-mode", mode);
+  } catch {
+    // ignore sandboxed storage errors
+  }
+}
+
 const state = {
   analysis: null as ContextAnalysis | null,
   conversations: [] as ConversationSummary[],
@@ -26,6 +42,7 @@ const state = {
   selectedId: "latest",
   windowOverride: 0, // 0 = auto
   gridMode: "window" as "window" | "active",
+  labelMode: loadSavedLabelMode(),
   categoryFilter: "all" as "all" | Exclude<CategoryId, "system">,
   liveEnabled: true,
   expandedAll: false,
@@ -85,6 +102,104 @@ function fmtRelTime(iso: string): string {
   const h = Math.floor(m / 60);
   if (h < 24) return `${h}h`;
   return `${Math.floor(h / 24)}d`;
+}
+
+function pad2(n: number): string {
+  return n < 10 ? `0${n}` : String(n);
+}
+
+function fmtClockTime(iso: string | undefined, withSeconds = false): string {
+  if (!iso) return "—";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "—";
+  const hh = pad2(d.getHours());
+  const mm = pad2(d.getMinutes());
+  return withSeconds ? `${hh}:${mm}:${pad2(d.getSeconds())}` : `${hh}:${mm}`;
+}
+
+function fmtShortDate(iso: string | undefined): string {
+  if (!iso) return "";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "";
+  const now = new Date();
+  const dd = pad2(d.getDate());
+  const mo = pad2(d.getMonth() + 1);
+  if (d.getFullYear() === now.getFullYear()) {
+    return `${dd}.${mo}`;
+  }
+  return `${dd}.${mo}.${String(d.getFullYear()).slice(-2)}`;
+}
+
+function isSameCalendarDay(aIso: string | undefined, bIso: string | undefined): boolean {
+  if (!aIso || !bIso) return true;
+  const a = new Date(aIso);
+  const b = new Date(bIso);
+  if (Number.isNaN(a.getTime()) || Number.isNaN(b.getTime())) return true;
+  return (
+    a.getFullYear() === b.getFullYear() &&
+    a.getMonth() === b.getMonth() &&
+    a.getDate() === b.getDate()
+  );
+}
+
+function fmtRecentTime(updatedIso: string | undefined, startIso?: string): string {
+  if (!updatedIso) return "—";
+  const clock = fmtClockTime(updatedIso, false);
+  if (clock === "—") return "—";
+  if (startIso && !isSameCalendarDay(updatedIso, startIso)) {
+    const d = fmtShortDate(updatedIso);
+    return d ? `${d} ${clock}` : clock;
+  }
+  return clock;
+}
+
+function fmtFullStartTime(iso: string | undefined): string {
+  if (!iso) return "unknown";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "unknown";
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
+}
+
+function getConvStartIso(c: ConversationSummary): string {
+  return c.parentId ? c.parentStartedAt || c.startedAt : c.startedAt;
+}
+
+function getConvPrimaryLabel(c: ConversationSummary): string {
+  const isSub = Boolean(c.parentId);
+  if (state.labelMode === "time") {
+    return fmtClockTime(getConvStartIso(c), true);
+  }
+  return isSub ? c.parentTitle || c.title : c.title;
+}
+
+function getConvSelectLabel(c: ConversationSummary): string {
+  const subTag = getConvSubagentTag(c);
+  if (state.labelMode === "time") {
+    const startIso = getConvStartIso(c);
+    const datePart = fmtShortDate(startIso);
+    const startPart = `${datePart ? `${datePart} ` : ""}${fmtClockTime(startIso, true)}`;
+    const recentPart = `recent: ${fmtRecentTime(c.updatedAt, startIso)}`;
+    const base = `${startPart} · ${recentPart}`;
+    return subTag ? `${base} — ${subTag}` : base;
+  }
+  const primary = getConvPrimaryLabel(c);
+  return subTag ? `${primary} — ${subTag}` : primary;
+}
+
+function getConvSubagentTag(c: ConversationSummary): string | null {
+  if (!c.parentId) return null;
+  return `subagent ${c.subagentIndex ?? 1}`;
+}
+
+function getConvTooltip(c: ConversationSummary): string {
+  const recent = fmtFullStartTime(c.updatedAt);
+  if (c.parentId) {
+    const parentName = c.parentTitle || c.title;
+    const roleSuffix = c.subagentRole ? ` (${c.subagentRole})` : "";
+    const started = fmtFullStartTime(c.parentStartedAt || c.startedAt);
+    return `${parentName} — subagent ${c.subagentIndex ?? 1}${roleSuffix}\nstarted ${started} · recent ${recent}`;
+  }
+  return `${c.title}\nstarted ${fmtFullStartTime(c.startedAt)} · recent ${recent}`;
 }
 
 function prettifyModelName(model: string): string {
@@ -338,7 +453,8 @@ function updateTopbarControls() {
   const optionsHtml = [
     `<option value="latest">● auto-follow latest</option>`,
     ...state.conversations.map((c) => {
-      const label = `${c.title} (${fmtTokens(c.totalContext)} · ${fmtRelTime(c.updatedAt)})`;
+      const displayName = getConvSelectLabel(c);
+      const label = `${displayName} (${fmtTokens(c.totalContext)} · ${fmtRelTime(c.updatedAt)})`;
       return `<option value="${esc(c.id)}">${esc(label)}</option>`;
     }),
   ].join("");
@@ -351,7 +467,7 @@ function renderRecentStrip() {
   const strip = document.getElementById("recent-strip");
   if (!strip) return;
 
-  const recent = state.conversations.slice(0, 5);
+  const recent = state.conversations.slice(0, 8);
   if (recent.length === 0) {
     strip.innerHTML = "";
     return;
@@ -363,15 +479,43 @@ function renderRecentStrip() {
   strip.innerHTML = `
     <div class="recent-strip-header">
       <span>recent conversations</span>
-      <span>${state.followLatest ? "auto-follow" : "pinned"}</span>
+      <span class="recent-strip-controls">
+        <span class="mode-switch" title="Switch conversation label between first prompt and start time">
+          show:
+          <button data-label-mode="prompt" class="${state.labelMode === "prompt" ? "active" : ""}">prompt</button>/
+          <button data-label-mode="time" class="${state.labelMode === "time" ? "active" : ""}">time</button>
+        </span>
+        <span class="recent-strip-sep">·</span>
+        <span>${state.followLatest ? "auto-follow" : "pinned"}</span>
+      </span>
     </div>
     <div class="recent-chips">
       ${recent
         .map((c, idx) => {
           const isActive = c.id === activeId;
+          const primaryLabel = getConvPrimaryLabel(c);
+          const subTag = getConvSubagentTag(c);
+          const tip = getConvTooltip(c);
+          const startIso = getConvStartIso(c);
+          const startDate = state.labelMode === "time" ? fmtShortDate(startIso) : "";
+          const recentTime =
+            state.labelMode === "time" ? fmtRecentTime(c.updatedAt, startIso) : "";
           return `
-            <button class="recent-chip${isActive ? " active" : ""}" data-recent-id="${esc(c.id)}" data-is-first="${idx === 0 ? "1" : "0"}" title="${esc(c.title)}">
-              <span class="recent-chip-title">${idx === 0 ? "● " : ""}${esc(c.title)}</span>
+            <button class="recent-chip${isActive ? " active" : ""}${subTag ? " is-subagent" : ""}" data-recent-id="${esc(c.id)}" data-is-first="${idx === 0 ? "1" : "0"}" title="${esc(tip)}">
+              ${
+                state.labelMode === "time"
+                  ? `<span class="recent-chip-head">
+                      <span class="recent-chip-title">${idx === 0 ? "● " : ""}${esc(primaryLabel)}</span>
+                      ${startDate ? `<span class="recent-chip-date">${esc(startDate)}</span>` : ""}
+                    </span>
+                    <span class="recent-chip-recent">recent: ${esc(recentTime)}</span>`
+                  : `<span class="recent-chip-title">${idx === 0 ? "● " : ""}${esc(primaryLabel)}</span>`
+              }
+              ${
+                subTag
+                  ? `<span class="recent-chip-subagent"><span class="tree-branch">└</span>${esc(subTag)}</span>`
+                  : ""
+              }
               <span class="recent-chip-meta">
                 <span>${fmtTokens(c.totalContext)}</span>
                 <span>${fmtRelTime(c.updatedAt)}</span>
@@ -382,6 +526,17 @@ function renderRecentStrip() {
         .join("")}
     </div>
   `;
+
+  strip.querySelectorAll<HTMLButtonElement>("[data-label-mode]").forEach((btn) => {
+    btn.onclick = () => {
+      const next = btn.dataset.labelMode === "time" ? "time" : "prompt";
+      if (state.labelMode === next) return;
+      state.labelMode = next;
+      saveLabelMode(next);
+      renderRecentStrip();
+      updateTopbarControls();
+    };
+  });
 
   strip.querySelectorAll<HTMLButtonElement>("[data-recent-id]").forEach((btn) => {
     btn.onclick = () => {

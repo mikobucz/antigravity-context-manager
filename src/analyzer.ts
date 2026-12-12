@@ -56,8 +56,15 @@ export interface ConversationSummary {
   contextWindow: number;
   utilizationPct: number;
   sizeBytes: number;
+  startedAt: string;
+  startedAtMs: number;
   updatedAt: string;
   updatedAtMs: number;
+  parentId?: string;
+  parentTitle?: string;
+  parentStartedAt?: string;
+  subagentIndex?: number;
+  subagentRole?: string;
 }
 
 export interface EnvironmentStats {
@@ -74,7 +81,13 @@ export interface ContextAnalysis {
   conversationId: string;
   title: string;
   model: string;
+  startedAt: string;
   updatedAt: string;
+  parentId?: string;
+  parentTitle?: string;
+  parentStartedAt?: string;
+  subagentIndex?: number;
+  subagentRole?: string;
   totalContext: number;
   freshInputTokens: number;
   cacheReadTokens: number;
@@ -360,6 +373,131 @@ function describeToolCall(tc: RawToolCall | undefined): {
   return { toolName, label: toolName };
 }
 
+const UUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
+const SENDER_UUID_RE =
+  /sender=([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i;
+const SWARM_ROLE_RE = /for @([a-z0-9_-]+)/i;
+
+function extractStartedAt(
+  entries: RawTranscriptEntry[],
+  fallbackMs: number
+): { startedAt: string; startedAtMs: number } {
+  // Prefer the first USER_INPUT timestamp (when the user started the prompt)
+  for (const e of entries) {
+    if (e.type === "USER_INPUT" && e.created_at) {
+      const ms = Date.parse(e.created_at);
+      if (Number.isFinite(ms)) {
+        return { startedAt: new Date(ms).toISOString(), startedAtMs: ms };
+      }
+    }
+  }
+  // Fallback to the earliest entry timestamp (e.g. for subagents)
+  for (const e of entries) {
+    if (e.created_at) {
+      const ms = Date.parse(e.created_at);
+      if (Number.isFinite(ms)) {
+        return { startedAt: new Date(ms).toISOString(), startedAtMs: ms };
+      }
+    }
+  }
+  return { startedAt: new Date(fallbackMs).toISOString(), startedAtMs: fallbackMs };
+}
+
+function extractSubagentInfo(
+  convId: string,
+  entries: RawTranscriptEntry[]
+): { parentId?: string; subagentRole?: string } {
+  let parentId: string | undefined;
+  let subagentRole: string | undefined;
+  const limit = Math.min(entries.length, 6);
+  for (let i = 0; i < limit; i++) {
+    const e = entries[i];
+    if (e.type === "USER_INPUT") break;
+    if (e.type !== "SYSTEM_MESSAGE" || !e.content) continue;
+    if (!parentId) {
+      const m = e.content.match(SENDER_UUID_RE);
+      if (m && m[1].toLowerCase() !== convId.toLowerCase()) {
+        parentId = m[1];
+      }
+    }
+    if (!subagentRole) {
+      const rm = e.content.match(SWARM_ROLE_RE);
+      if (rm) subagentRole = rm[1];
+    }
+  }
+  return { parentId, subagentRole };
+}
+
+interface SpawnedChildInfo {
+  order: number;
+  role?: string;
+}
+
+function extractSpawnedChildren(entries: RawTranscriptEntry[]): Map<string, SpawnedChildInfo> {
+  const children = new Map<string, SpawnedChildInfo>();
+  let pending: RawToolCall[] = [];
+  let nextOrder = 1;
+
+  for (const e of entries) {
+    if (e.type === "USER_INPUT") {
+      pending = [];
+    } else if (e.type === "PLANNER_RESPONSE") {
+      pending = Array.isArray(e.tool_calls) ? [...e.tool_calls] : [];
+    } else if (e.type === "GENERIC") {
+      const tc = pending.shift();
+      if (!tc || !e.content) continue;
+      if (tc.name === "invoke_subagent" || tc.name === "swarm") {
+        // Match conversationId or conversation_id in tool output
+        const matches = e.content.matchAll(
+          /"(?:conversationId|conversation_id)"\s*:\s*"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})"/gi
+        );
+        const roleRaw = tc.args?.Role ?? tc.args?.name;
+        const role = roleRaw ? unwrapJsonString(roleRaw) : undefined;
+        for (const m of matches) {
+          const childId = m[1];
+          if (!children.has(childId)) {
+            children.set(childId, { order: nextOrder++, role });
+          }
+        }
+      }
+    }
+  }
+
+  return children;
+}
+
+interface ParentMeta {
+  title: string;
+  startedAt: string;
+  spawnedChildren: Map<string, SpawnedChildInfo>;
+}
+
+function loadParentMetaFromDisk(brainDir: string, parentId: string): ParentMeta | null {
+  if (!UUID_RE.test(parentId)) return null;
+  const safeId = path.basename(parentId);
+  const tf = findTranscriptPath(path.join(brainDir, safeId));
+  if (!tf) return null;
+  try {
+    const stat = fs.statSync(tf);
+    const entries = parseJsonlFile(tf);
+    let title = "Untitled conversation";
+    for (const e of entries) {
+      if (e.type === "USER_INPUT" && e.content) {
+        const text = extractUserRequestText(e.content);
+        if (text) {
+          title = truncate(text, 72);
+          break;
+        }
+      }
+    }
+    const { startedAt } = extractStartedAt(entries, stat.mtimeMs);
+    const spawnedChildren = extractSpawnedChildren(entries);
+    return { title, startedAt, spawnedChildren };
+  } catch {
+    return null;
+  }
+}
+
 export function listConversations(limit = 30): ConversationSummary[] {
   const brainDir = getBrainDir();
   if (!fs.existsSync(brainDir)) return [];
@@ -384,6 +522,8 @@ export function listConversations(limit = 30): ConversationSummary[] {
   const selected = candidates.slice(0, limit);
 
   const results: ConversationSummary[] = [];
+  const parentMetaCache = new Map<string, ParentMeta>();
+
   for (const c of selected) {
     try {
       const entries = parseJsonlFile(c.filePath);
@@ -405,6 +545,13 @@ export function listConversations(limit = 30): ConversationSummary[] {
         }
       }
 
+      const { startedAt, startedAtMs } = extractStartedAt(entries, c.mtimeMs);
+      const { parentId, subagentRole } =
+        title === "Untitled conversation" ? extractSubagentInfo(c.id, entries) : {};
+      const spawnedChildren = extractSpawnedChildren(entries);
+
+      parentMetaCache.set(c.id, { title, startedAt, spawnedChildren });
+
       const contextWindow = inferContextWindow(model);
       results.push({
         id: c.id,
@@ -415,11 +562,62 @@ export function listConversations(limit = 30): ConversationSummary[] {
         contextWindow,
         utilizationPct: contextWindow > 0 ? (totalContext / contextWindow) * 100 : 0,
         sizeBytes: c.size,
+        startedAt,
+        startedAtMs,
         updatedAt: new Date(c.mtimeMs).toISOString(),
         updatedAtMs: c.mtimeMs,
+        ...(parentId ? { parentId } : {}),
+        ...(subagentRole ? { subagentRole } : {}),
       });
     } catch {
       // Skip malformed conversation
+    }
+  }
+
+  // Enrich subagents with parent title, parent start time, and deterministic 1-based index
+  const childrenByParent = new Map<string, ConversationSummary[]>();
+  for (const conv of results) {
+    if (!conv.parentId) continue;
+    const list = childrenByParent.get(conv.parentId) || [];
+    list.push(conv);
+    childrenByParent.set(conv.parentId, list);
+  }
+
+  for (const [parentId, children] of childrenByParent.entries()) {
+    let pMeta = parentMetaCache.get(parentId) || null;
+    if (!pMeta) {
+      pMeta = loadParentMetaFromDisk(brainDir, parentId);
+      if (pMeta) parentMetaCache.set(parentId, pMeta);
+    }
+
+    // Sort fallback by startedAtMs ascending so numbering is stable
+    const sorted = [...children].sort(
+      (a, b) => a.startedAtMs - b.startedAtMs || a.id.localeCompare(b.id)
+    );
+
+    const usedOrders = new Set<number>();
+    for (const child of sorted) {
+      const spawnInfo = pMeta?.spawnedChildren.get(child.id);
+      if (spawnInfo) {
+        child.subagentIndex = spawnInfo.order;
+        usedOrders.add(spawnInfo.order);
+        if (!child.subagentRole && spawnInfo.role) {
+          child.subagentRole = spawnInfo.role;
+        }
+      }
+    }
+
+    let fallbackOrder = 1;
+    for (const child of sorted) {
+      if (child.subagentIndex == null) {
+        while (usedOrders.has(fallbackOrder)) fallbackOrder++;
+        child.subagentIndex = fallbackOrder;
+        usedOrders.add(fallbackOrder);
+      }
+      if (pMeta) {
+        child.parentTitle = pMeta.title;
+        child.parentStartedAt = pMeta.startedAt;
+      }
     }
   }
 
@@ -738,11 +936,43 @@ export function analyzeConversation(
   const cacheHitRate = latestTotalContext > 0 ? latestCacheRead / latestTotalContext : 0;
   const envStats = collectEnvironmentStats();
 
+  const { startedAt } = extractStartedAt(entries, stat.mtimeMs);
+  let parentId: string | undefined;
+  let parentTitle: string | undefined;
+  let parentStartedAt: string | undefined;
+  let subagentIndex: number | undefined;
+  let subagentRole: string | undefined;
+
+  if (title === "Untitled conversation") {
+    const info = extractSubagentInfo(safeId, entries);
+    parentId = info.parentId;
+    subagentRole = info.subagentRole;
+    if (parentId) {
+      const pMeta = loadParentMetaFromDisk(brainDir, parentId);
+      if (pMeta) {
+        parentTitle = pMeta.title;
+        parentStartedAt = pMeta.startedAt;
+        const spawnInfo = pMeta.spawnedChildren.get(safeId);
+        if (spawnInfo) {
+          subagentIndex = spawnInfo.order;
+          if (!subagentRole && spawnInfo.role) subagentRole = spawnInfo.role;
+        }
+        title = `${pMeta.title} — subagent ${subagentIndex ?? 1}`;
+      }
+    }
+  }
+
   return {
     conversationId: safeId,
     title,
     model,
+    startedAt,
     updatedAt: stat.mtime.toISOString(),
+    ...(parentId ? { parentId } : {}),
+    ...(parentTitle ? { parentTitle } : {}),
+    ...(parentStartedAt ? { parentStartedAt } : {}),
+    ...(subagentIndex != null ? { subagentIndex } : {}),
+    ...(subagentRole ? { subagentRole } : {}),
     totalContext: latestTotalContext,
     freshInputTokens: latestFreshInput,
     cacheReadTokens: latestCacheRead,
