@@ -48,6 +48,7 @@ const state = {
   expandedAll: false,
   showChart: false,
   expandedSteps: new Set<string>(),
+  expandedRecs: new Set<string>(),
   inFlight: false,
   canMessage: false,
   canUpdateContext: false,
@@ -233,6 +234,12 @@ function buildTextReport(a: ContextAnalysis): string {
     lines.push("Top context hogs:");
     for (const h of a.topHogs.slice(0, 5)) {
       lines.push(`  [${h.toolName || h.category}] ${h.label}: ~${fmtTokens(h.tokens)}`);
+    }
+  }
+  if ((a.recommendations || []).length > 0) {
+    lines.push("Recommendations:");
+    for (const r of a.recommendations.slice(0, 5)) {
+      lines.push(`  [${r.severity}] ${r.title}${r.savingsTokens > 0 ? ` (~${fmtTokens(r.savingsTokens)})` : ""} — ${r.action}`);
     }
   }
   return lines.join("\n");
@@ -704,6 +711,50 @@ function renderHogRow(h: ContextHogItem, idx: number): string {
   `;
 }
 
+function renderRecommendations(a: ContextAnalysis): string {
+  const recs = a.recommendations || [];
+  const header = `
+    <div class="term-section-title">
+      Recommendations
+      <span class="term-muted">· ${
+        a.reclaimableTokens > 0
+          ? `could free ~${fmtTokens(a.reclaimableTokens)} (${a.reclaimablePct.toFixed(0)}% of active) · heuristic estimate`
+          : "heuristic estimates"
+      }</span>
+    </div>`;
+  if (recs.length === 0) {
+    return `<div class="term-section">${header}
+      <div class="term-subline"><span class="tree-branch">└</span>nothing obvious to trim right now</div>
+      <div class="term-subline term-muted"><span class="tree-branch">└</span>checked: duplicate reads · oversized outputs · stale outputs · large call args · thinking share · memory files · cache hit · window pressure</div></div>`;
+  }
+  const rows = recs
+    .map((r) => {
+      const open = state.expandedRecs.has(r.id);
+      const save = r.savingsTokens > 0 ? `~${fmtTokens(r.savingsTokens)}` : "tip";
+      const examples = r.examples
+        .map(
+          (e) =>
+            `<div class="rec-ex"><span class="tree-branch">·</span>${esc(e.label)} <span class="term-muted">~${fmtTokens(e.tokens)}</span></div>`
+        )
+        .join("");
+      return `
+      <div class="rec-row sev-${r.severity}${open ? " expanded" : ""}" data-rec-id="${esc(r.id)}">
+        <div class="rec-line">
+          <span class="rec-dot"></span>
+          <span class="rec-title">${esc(r.title)}</span>
+          <span class="rec-save">${save}</span>
+        </div>
+        <div class="rec-body">
+          <div class="rec-detail">${esc(r.detail)}</div>
+          ${examples}
+          <div class="rec-action"><span class="term-muted">→</span> ${esc(r.action)}</div>
+        </div>
+      </div>`;
+    })
+    .join("");
+  return `<div class="term-section">${header}<div class="rec-list">${rows}</div></div>`;
+}
+
 function renderContent() {
   renderShellIfNeeded();
   const container = document.getElementById("content-stack");
@@ -849,6 +900,8 @@ function renderContent() {
         </div>
       </div>
 
+      ${renderRecommendations(a)}
+
       ${
         state.showChart
           ? `<div class="term-section">
@@ -914,6 +967,17 @@ function wireContentEvents() {
       if (!key) return;
       if (state.expandedSteps.has(key)) state.expandedSteps.delete(key);
       else state.expandedSteps.add(key);
+      row.classList.toggle("expanded");
+    };
+  });
+
+  document.querySelectorAll<HTMLElement>(".rec-line").forEach((line) => {
+    line.onclick = () => {
+      const row = line.closest<HTMLElement>(".rec-row");
+      const id = row?.dataset.recId;
+      if (!id || !row) return;
+      if (state.expandedRecs.has(id)) state.expandedRecs.delete(id);
+      else state.expandedRecs.add(id);
       row.classList.toggle("expanded");
     };
   });

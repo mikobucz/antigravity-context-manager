@@ -651,3 +651,23 @@ html, body {
     height: 10px;
   }
 }
+
+/* ---------- Recommendations ---------- */
+.rec-list { display: flex; flex-direction: column; gap: 2px; margin-top: 4px; }
+.rec-row { border-radius: 4px; }
+.rec-line {
+  display: flex; align-items: center; gap: 8px;
+  padding: 4px 6px; cursor: pointer; border-radius: 4px;
+}
+.rec-line:hover { background: rgba(255, 255, 255, 0.05); }
+.rec-dot { width: 8px; height: 8px; border-radius: 50%; flex: none; background: var(--accent); }
+.rec-row.sev-high .rec-dot { background: var(--danger); }
+.rec-row.sev-medium .rec-dot { background: var(--prompt); }
+.rec-row.sev-low .rec-dot { background: var(--accent); }
+.rec-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rec-save { flex: none; color: var(--free-color); font-variant-numeric: tabular-nums; }
+.rec-body { display: none; padding: 2px 6px 8px 22px; font-size: 0.92em; line-height: 1.45; }
+.rec-row.expanded .rec-body { display: block; }
+.rec-detail { opacity: 0.8; margin-bottom: 4px; }
+.rec-ex { opacity: 0.9; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rec-action { margin-top: 6px; }
