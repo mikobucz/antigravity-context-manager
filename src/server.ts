@@ -8,7 +8,7 @@ import {
   analyzeConversation,
   formatTextSummary,
   listConversations,
-} from "./analyzer.js";
+} from "./analyzer/index.js";
 
 const APP_URI = "ui://context-inspector/app.html";
 const APP_MIME = "text/html;profile=mcp-app";
