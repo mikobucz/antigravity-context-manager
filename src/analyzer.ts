@@ -67,6 +67,7 @@ export interface ConversationSummary {
   parentStartedAt?: string;
   subagentIndex?: number;
   subagentRole?: string;
+  awaitingAgent?: boolean;
 }
 
 export interface EnvironmentStats {
@@ -736,6 +737,21 @@ export function listConversations(limit = 30): ConversationSummary[] {
 
       parentMetaCache.set(c.id, { title: annotationTitle || title, startedAt, spawnedChildren });
 
+      const lastEntry = entries.length > 0 ? entries[entries.length - 1] : undefined;
+      let awaitingAgent = false;
+      if (lastEntry) {
+        if (
+          lastEntry.type === "USER_INPUT" ||
+          lastEntry.type === "GENERIC" ||
+          lastEntry.type === "SYSTEM_MESSAGE"
+        ) {
+          awaitingAgent = true;
+        } else if (lastEntry.type === "PLANNER_RESPONSE") {
+          awaitingAgent =
+            Array.isArray(lastEntry.tool_calls) && lastEntry.tool_calls.length > 0;
+        }
+      }
+
       const contextWindow = inferContextWindow(model);
       results.push({
         id: c.id,
@@ -752,6 +768,7 @@ export function listConversations(limit = 30): ConversationSummary[] {
         startedAtMs,
         updatedAt: new Date(c.mtimeMs).toISOString(),
         updatedAtMs: c.mtimeMs,
+        awaitingAgent,
         ...(parentId ? { parentId } : {}),
         ...(subagentRole ? { subagentRole } : {}),
       });

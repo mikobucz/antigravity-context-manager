@@ -33,11 +33,66 @@ function saveLabelMode(mode: "prompt" | "time") {
   }
 }
 
+interface ContextLimits {
+  warn: number; // yellow threshold (tokens)
+  danger: number; // red threshold (tokens)
+  barMax: number; // 100% bar cap in /global (tokens; 0 = model window)
+}
+
+const DEFAULT_LIMITS: ContextLimits = {
+  warn: 70_000,
+  danger: 120_000,
+  barMax: 150_000,
+};
+
+function sanitizeLimits(raw: Partial<ContextLimits> | null | undefined): ContextLimits {
+  const warn =
+    typeof raw?.warn === "number" && Number.isFinite(raw.warn) && raw.warn >= 0
+      ? Math.round(raw.warn)
+      : DEFAULT_LIMITS.warn;
+  const danger =
+    typeof raw?.danger === "number" && Number.isFinite(raw.danger) && raw.danger >= 0
+      ? Math.max(warn, Math.round(raw.danger))
+      : Math.max(warn, DEFAULT_LIMITS.danger);
+  const barMax =
+    typeof raw?.barMax === "number" && Number.isFinite(raw.barMax) && raw.barMax >= 0
+      ? Math.round(raw.barMax)
+      : DEFAULT_LIMITS.barMax;
+  return { warn, danger, barMax };
+}
+
+function loadSavedLimits(): ContextLimits {
+  try {
+    const raw = localStorage.getItem("ctx-inspector-limits");
+    if (!raw) return { ...DEFAULT_LIMITS };
+    return sanitizeLimits(JSON.parse(raw) as Partial<ContextLimits>);
+  } catch {
+    return { ...DEFAULT_LIMITS };
+  }
+}
+
+function saveLimits(limits: ContextLimits) {
+  try {
+    localStorage.setItem("ctx-inspector-limits", JSON.stringify(limits));
+  } catch {
+    // ignore sandboxed storage errors
+  }
+}
+
+function fmtLimK(tokens: number): string {
+  if (tokens <= 0) return "0";
+  const k = tokens / 1000;
+  return Number.isInteger(k) ? `${k}k` : `${k.toFixed(1)}k`;
+}
+
 const state = {
   analysis: null as ContextAnalysis | null,
   conversations: [] as ConversationSummary[],
   globalConversations: [] as ConversationSummary[],
   globalLoading: false,
+  globalFilter: "all" as "all" | "working",
+  limits: loadSavedLimits(),
+  limitsOpen: false,
   viewMode: "detail" as "detail" | "global",
   error: null as string | null,
   loading: true,
@@ -164,13 +219,17 @@ function fmtFullStartTime(iso: string | undefined): string {
   return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
 }
 
-const CONTEXT_WARN_TOKENS = 80_000;
-const CONTEXT_DANGER_TOKENS = 120_000;
-
 function getContextLevel(tokens: number): "" | "warn" | "danger" {
-  if (tokens >= CONTEXT_DANGER_TOKENS) return "danger";
-  if (tokens >= CONTEXT_WARN_TOKENS) return "warn";
+  if (state.limits.danger > 0 && tokens >= state.limits.danger) return "danger";
+  if (state.limits.warn > 0 && tokens >= state.limits.warn) return "warn";
   return "";
+}
+
+function isConvWorking(c: ConversationSummary): boolean {
+  const ageSec = Math.max(0, (Date.now() - c.updatedAtMs) / 1000);
+  if (ageSec < 25) return true;
+  if (c.awaitingAgent && ageSec < 120) return true;
+  return false;
 }
 
 function getConvStartIso(c: ConversationSummary): string {
@@ -526,6 +585,11 @@ function renderRecentStrip() {
     <div class="recent-strip-header">
       <span>${isGlobal ? "all conversations" : "recent conversations"}</span>
       <span class="recent-strip-controls">
+        <button id="btn-limits" class="btn-limits${state.limitsOpen ? " active" : ""}" title="Click to change personal token limits (yellow / red / 100% bar)">
+          <span class="lim-label">change limits</span>
+          <span class="lim-vals"><span class="lim-y">${fmtLimK(state.limits.warn)}</span>/<span class="lim-r">${fmtLimK(state.limits.danger)}</span>/<span class="lim-m">${state.limits.barMax > 0 ? fmtLimK(state.limits.barMax) : "win"}</span></span>
+        </button>
+        <span class="recent-strip-sep">·</span>
         <span class="mode-switch" title="Switch conversation label between first prompt and start time">
           show:
           <button data-label-mode="prompt" class="${state.labelMode === "prompt" ? "active" : ""}">prompt</button>/
@@ -536,30 +600,64 @@ function renderRecentStrip() {
       </span>
     </div>
     ${
+      state.limitsOpen
+        ? `<div class="limits-editor">
+            <span class="limits-chip lim-green-hint" title="Green below yellow limit">
+              <span class="lim-dot green"></span>&lt;${fmtLimK(state.limits.warn)}
+            </span>
+            <label class="limits-field" title="Yellow starts at (in thousands of tokens)">
+              <span class="lim-dot yellow"></span>
+              <span>≥</span>
+              <input id="lim-warn" type="number" min="0" step="5" value="${Math.round(state.limits.warn / 1000)}" />
+              <span>k</span>
+            </label>
+            <label class="limits-field" title="Red starts at (in thousands of tokens)">
+              <span class="lim-dot red"></span>
+              <span>≥</span>
+              <input id="lim-danger" type="number" min="0" step="5" value="${Math.round(state.limits.danger / 1000)}" />
+              <span>k</span>
+            </label>
+            <label class="limits-field" title="100% of bar in /global (in thousands of tokens; 0 = model window)">
+              <span class="lim-bar-label">100%</span>
+              <input id="lim-barmax" type="number" min="0" step="10" value="${Math.round(state.limits.barMax / 1000)}" />
+              <span>k</span>
+            </label>
+            <span class="limits-actions">
+              <button id="lim-use-win" class="btn-limits-mini${state.limits.barMax === 0 ? " active" : ""}" title="Use real model context window for 100%">win</button>
+              <button id="lim-reset" class="btn-limits-mini" title="Reset to 70k / 120k / 150k">reset</button>
+            </span>
+          </div>`
+        : ""
+    }
+    ${
       isGlobal || recent.length === 0
         ? ""
         : `<div class="recent-chips">
       ${recent
         .map((c, idx) => {
           const isActive = c.id === activeId;
+          const isWorking = isConvWorking(c);
           const level = getContextLevel(c.totalContext);
           const primaryLabel = getConvPrimaryLabel(c);
           const subTag = getConvSubagentTag(c);
-          const tip = getConvTooltip(c);
+          const tip = `${isWorking ? "[working] " : ""}${getConvTooltip(c)}`;
           const startIso = getConvStartIso(c);
           const startDate = state.labelMode === "time" ? fmtShortDate(startIso) : "";
           const recentTime =
             state.labelMode === "time" ? fmtRecentTime(c.updatedAt, startIso) : "";
+          const dotHtml = isWorking
+            ? `<span class="status-dot working" title="Working"></span>`
+            : "";
           return `
-            <button class="recent-chip${isActive ? " active" : ""}${subTag ? " is-subagent" : ""}${level ? ` ctx-${level}` : ""}" data-recent-id="${esc(c.id)}" data-is-first="${idx === 0 ? "1" : "0"}" title="${esc(tip)}">
+            <button class="recent-chip${isActive ? " active" : ""}${isWorking ? " is-working" : ""}${subTag ? " is-subagent" : ""}${level ? ` ctx-${level}` : ""}" data-recent-id="${esc(c.id)}" data-is-first="${idx === 0 ? "1" : "0"}" title="${esc(tip)}">
               ${
                 state.labelMode === "time"
                   ? `<span class="recent-chip-head">
-                      <span class="recent-chip-title">${idx === 0 ? "● " : ""}${esc(primaryLabel)}</span>
+                      <span class="recent-chip-title">${dotHtml}${esc(primaryLabel)}</span>
                       ${startDate ? `<span class="recent-chip-date">${esc(startDate)}</span>` : ""}
                     </span>
                     <span class="recent-chip-recent">recent: ${esc(recentTime)}</span>`
-                  : `<span class="recent-chip-title">${idx === 0 ? "● " : ""}${esc(primaryLabel)}</span>`
+                  : `<span class="recent-chip-title">${dotHtml}${esc(primaryLabel)}</span>`
               }
               ${
                 subTag
@@ -577,6 +675,71 @@ function renderRecentStrip() {
     </div>`
     }
   `;
+
+  const btnLimits = strip.querySelector<HTMLButtonElement>("#btn-limits");
+  if (btnLimits) {
+    btnLimits.onclick = () => {
+      state.limitsOpen = !state.limitsOpen;
+      renderRecentStrip();
+    };
+  }
+
+  const applyLimitsFromInputs = (rerenderStrip = false) => {
+    const warnEl = strip.querySelector<HTMLInputElement>("#lim-warn");
+    const dangerEl = strip.querySelector<HTMLInputElement>("#lim-danger");
+    const barEl = strip.querySelector<HTMLInputElement>("#lim-barmax");
+    const warnK = Number(warnEl?.value);
+    const dangerK = Number(dangerEl?.value);
+    const barK = Number(barEl?.value);
+    state.limits = sanitizeLimits({
+      warn: Number.isFinite(warnK) && warnK >= 0 ? warnK * 1000 : state.limits.warn,
+      danger: Number.isFinite(dangerK) && dangerK >= 0 ? dangerK * 1000 : state.limits.danger,
+      barMax: Number.isFinite(barK) && barK >= 0 ? barK * 1000 : state.limits.barMax,
+    });
+    saveLimits(state.limits);
+    if (rerenderStrip) {
+      renderRecentStrip();
+    } else {
+      const btn = strip.querySelector<HTMLButtonElement>("#btn-limits");
+      if (btn) {
+        btn.innerHTML = `<span class="lim-label">change limits</span> <span class="lim-vals"><span class="lim-y">${fmtLimK(state.limits.warn)}</span>/<span class="lim-r">${fmtLimK(state.limits.danger)}</span>/<span class="lim-m">${state.limits.barMax > 0 ? fmtLimK(state.limits.barMax) : "win"}</span></span>`;
+      }
+      const greenHint = strip.querySelector<HTMLElement>(".lim-green-hint");
+      if (greenHint) {
+        greenHint.innerHTML = `<span class="lim-dot green"></span>&lt;${fmtLimK(state.limits.warn)}`;
+      }
+      const winBtn = strip.querySelector<HTMLButtonElement>("#lim-use-win");
+      if (winBtn) {
+        winBtn.classList.toggle("active", state.limits.barMax === 0);
+      }
+    }
+    renderContent();
+  };
+
+  strip.querySelectorAll<HTMLInputElement>("#lim-warn, #lim-danger, #lim-barmax").forEach((inp) => {
+    inp.oninput = () => applyLimitsFromInputs(false);
+    inp.onchange = () => applyLimitsFromInputs(true);
+  });
+
+  const btnLimWin = strip.querySelector<HTMLButtonElement>("#lim-use-win");
+  if (btnLimWin) {
+    btnLimWin.onclick = () => {
+      state.limits = sanitizeLimits({ ...state.limits, barMax: 0 });
+      saveLimits(state.limits);
+      renderRecentStrip();
+      renderContent();
+    };
+  }
+
+  const btnLimReset = strip.querySelector<HTMLButtonElement>("#lim-reset");
+  if (btnLimReset) {
+    btnLimReset.onclick = () => {
+      state.limits = { ...DEFAULT_LIMITS };
+      saveLimits(state.limits);
+      renderRecentStrip();
+      renderContent();
+    };
+  }
 
   const btnGlobal = strip.querySelector<HTMLButtonElement>("#btn-global");
   if (btnGlobal) {
@@ -651,6 +814,13 @@ function renderGlobalView(): string {
   const activeId = state.analysis?.conversationId ?? "";
   const newestId = list[0]?.id ?? "";
 
+  const workingIds = new Set<string>();
+  for (const c of list) {
+    if (isConvWorking(c)) workingIds.add(c.id);
+  }
+  const workingCount = workingIds.size;
+  const idleCount = Math.max(0, list.length - workingCount);
+
   const byId = new Map<string, ConversationSummary>();
   for (const c of list) {
     byId.set(c.id, c);
@@ -692,14 +862,22 @@ function renderGlobalView(): string {
     return bMax - aMax;
   });
 
-  const renderRow = (c: ConversationSummary, isChild: boolean, isOrphanSub = false): string => {
-    const pct = Math.max(0, Math.min(100, c.utilizationPct || 0));
+  const renderRow = (
+    c: ConversationSummary,
+    isChild: boolean,
+    isOrphanSub = false,
+    hasWorkingChild = false
+  ): string => {
+    const effectiveMax = state.limits.barMax > 0 ? state.limits.barMax : c.contextWindow;
+    const rawPct = effectiveMax > 0 ? (c.totalContext / effectiveMax) * 100 : 0;
+    const barPct = Math.max(0, Math.min(100, rawPct));
     const level = getContextLevel(c.totalContext);
     const fillClass = level;
     const pctTextClass = level ? `pct-${level}` : "";
     const subTag = getConvSubagentTag(c);
     const isActive = c.id === activeId;
     const isNewest = c.id === newestId;
+    const isWorking = workingIds.has(c.id);
     const proj = c.projectName || "unknown";
     const projClass = c.projectName ? "" : " unknown";
 
@@ -713,14 +891,27 @@ function renderGlobalView(): string {
         ? `${fmtRecentTime(c.updatedAt, startIso)} · ${fmtRelTime(c.updatedAt)}`
         : fmtRelTime(c.updatedAt);
 
+    const statusLabel = isWorking
+      ? "working"
+      : hasWorkingChild
+        ? "subagent working"
+        : "idle";
+
+    const limitLine =
+      state.limits.barMax > 0
+        ? `${fmtTokens(c.totalContext)}/${fmtTokens(effectiveMax)} (${rawPct.toFixed(1)}%) · window ${fmtTokens(c.contextWindow)}`
+        : `${fmtTokens(c.totalContext)}/${fmtTokens(c.contextWindow)} (${rawPct.toFixed(1)}%)`;
+
     const fullTip = [
+      `status: ${statusLabel}`,
       c.projectName ? `project: ${c.projectName}` : "project: unknown",
       getConvTooltip(c),
-      `${fmtTokens(c.totalContext)}/${fmtTokens(c.contextWindow)} (${pct.toFixed(1)}%)`,
+      limitLine,
     ].join("\n");
 
     const rowClasses = [
       "global-row",
+      isWorking ? "is-working" : hasWorkingChild ? "has-working-child" : "is-idle",
       isActive ? "is-active" : "",
       isChild ? "is-tree-child" : "",
       isOrphanSub ? "is-subagent" : "",
@@ -729,60 +920,105 @@ function renderGlobalView(): string {
       .filter(Boolean)
       .join(" ");
 
+    const dotHtml = isWorking
+      ? `<span class="status-dot working" title="Working"></span>`
+      : hasWorkingChild
+        ? `<span class="status-dot working" title="Subagent working"></span>`
+        : `<span class="status-dot idle" title="Idle"></span>`;
+
     return `
       <button class="${rowClasses}" data-global-id="${esc(c.id)}" data-is-first="${isNewest ? "1" : "0"}" title="${esc(fullTip)}">
         <div class="global-row-top">
           <div class="global-row-left">
+            ${dotHtml}
             ${!isChild ? `<span class="global-project${projClass}">${esc(proj)}</span>` : ""}
-            <span class="global-title">${isNewest ? "● " : ""}${esc(isChild ? (c.subagentRole || subTag || convDisplayTitle) : convDisplayTitle)}</span>
+            <span class="global-title">${esc(isChild ? (c.subagentRole || subTag || convDisplayTitle) : convDisplayTitle)}</span>
             ${subTag && (!isChild || c.subagentRole) ? `<span class="global-subagent">${esc(subTag)}</span>` : ""}
           </div>
-          <span class="global-time">${esc(timeStr)}</span>
+          <span class="global-row-right">
+            ${
+              isWorking
+                ? `<span class="global-working-badge">working</span>`
+                : hasWorkingChild
+                  ? `<span class="global-sub-working-badge">sub working</span>`
+                  : ""
+            }
+            <span class="global-time">${esc(timeStr)}</span>
+          </span>
         </div>
         <div class="global-bar-wrap">
           <div class="global-bar-track">
-            <div class="global-bar-fill${fillClass ? ` ${fillClass}` : ""}" style="width:${pct.toFixed(1)}%"></div>
+            <div class="global-bar-fill${fillClass ? ` ${fillClass}` : ""}" style="width:${barPct.toFixed(1)}%"></div>
           </div>
           <span class="global-stats">
-            <span class="${pctTextClass}">${fmtTokens(c.totalContext)}</span>/${fmtTokens(c.contextWindow)} <span class="${pctTextClass}">(${pct.toFixed(1)}%)</span>
+            <span class="${pctTextClass}">${fmtTokens(c.totalContext)}</span>/${fmtTokens(effectiveMax)} <span class="${pctTextClass}">(${rawPct.toFixed(1)}%)</span>
           </span>
         </div>
       </button>
     `;
   };
 
-  const rows = roots
-    .map((root) => {
-      const children = childrenByParent.get(root.id) || [];
-      if (children.length === 0) {
-        return renderRow(root, false, Boolean(root.parentId));
-      }
-      return `
-        <div class="global-group">
-          <div class="global-parent-wrap">
-            ${renderRow(root, false, false)}
-          </div>
-          <div class="global-children">
-            ${children
-              .map(
-                (ch) => `
-                <div class="global-child-item">
-                  ${renderRow(ch, true, false)}
-                </div>`
-              )
-              .join("")}
-          </div>
-        </div>
-      `;
-    })
-    .join("");
+  const visibleRoots =
+    state.globalFilter === "working"
+      ? roots.filter(
+          (r) =>
+            workingIds.has(r.id) ||
+            (childrenByParent.get(r.id) || []).some((ch) => workingIds.has(ch.id))
+        )
+      : roots;
+
+  const rows =
+    visibleRoots.length > 0
+      ? visibleRoots
+          .map((root) => {
+            const allChildren = childrenByParent.get(root.id) || [];
+            const children =
+              state.globalFilter === "working"
+                ? allChildren.filter((ch) => workingIds.has(ch.id))
+                : allChildren;
+            const anyChildWorking = allChildren.some((ch) => workingIds.has(ch.id));
+            if (children.length === 0) {
+              return renderRow(root, false, Boolean(root.parentId), anyChildWorking);
+            }
+            return `
+              <div class="global-group">
+                <div class="global-parent-wrap">
+                  ${renderRow(root, false, false, anyChildWorking)}
+                </div>
+                <div class="global-children">
+                  ${children
+                    .map(
+                      (ch) => `
+                      <div class="global-child-item">
+                        ${renderRow(ch, true, false, false)}
+                      </div>`
+                    )
+                    .join("")}
+                </div>
+              </div>
+            `;
+          })
+          .join("")
+      : `<div class="status-banner">No conversations are actively working right now.</div>`;
 
   return `
     <div class="term-panel">
       <div class="cmd-header">
         <div class="cmd-line">
-          <span><span class="cmd-prompt">&gt;</span> /global</span>
-          <span class="term-muted">${list.length} ${list.length === 1 ? "conversation" : "conversations"} · newest first</span>
+          <span class="global-header-left">
+            <span><span class="cmd-prompt">&gt;</span> /global</span>
+            <span class="global-status-summary">
+              <span class="global-count-working${workingCount > 0 ? " active" : ""}">
+                <span class="status-dot ${workingCount > 0 ? "working" : "idle"}"></span>${workingCount} working
+              </span>
+              <span class="term-muted">· ${idleCount} idle</span>
+            </span>
+          </span>
+          <span class="mode-switch" title="Filter conversations by activity">
+            show:
+            <button data-global-filter="all" class="${state.globalFilter === "all" ? "active" : ""}">all</button>/
+            <button data-global-filter="working" class="${state.globalFilter === "working" ? "active" : ""}">working</button>
+          </span>
         </div>
         <div class="cmd-sub"><span class="tree-branch">└</span>Project · Conversation · Context Fill</div>
       </div>
@@ -988,6 +1224,12 @@ function renderContent() {
 
   if (state.viewMode === "global") {
     container.innerHTML = renderGlobalView();
+    container.querySelectorAll<HTMLButtonElement>("[data-global-filter]").forEach((btn) => {
+      btn.onclick = () => {
+        state.globalFilter = btn.dataset.globalFilter === "working" ? "working" : "all";
+        renderContent();
+      };
+    });
     container.querySelectorAll<HTMLButtonElement>("[data-global-id]").forEach((btn) => {
       btn.onclick = () => {
         const id = btn.dataset.globalId;
