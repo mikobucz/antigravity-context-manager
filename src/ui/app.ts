@@ -36,6 +36,9 @@ function saveLabelMode(mode: "prompt" | "time") {
 const state = {
   analysis: null as ContextAnalysis | null,
   conversations: [] as ConversationSummary[],
+  globalConversations: [] as ConversationSummary[],
+  globalLoading: false,
+  viewMode: "detail" as "detail" | "global",
   error: null as string | null,
   loading: true,
   followLatest: true,
@@ -159,6 +162,15 @@ function fmtFullStartTime(iso: string | undefined): string {
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return "unknown";
   return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
+}
+
+const CONTEXT_WARN_TOKENS = 80_000;
+const CONTEXT_DANGER_TOKENS = 120_000;
+
+function getContextLevel(tokens: number): "" | "warn" | "danger" {
+  if (tokens >= CONTEXT_DANGER_TOKENS) return "danger";
+  if (tokens >= CONTEXT_WARN_TOKENS) return "warn";
+  return "";
 }
 
 function getConvStartIso(c: ConversationSummary): string {
@@ -300,6 +312,32 @@ function applyPayload(payload: Payload | undefined, isBackgroundPoll = false) {
   renderContent();
 }
 
+async function fetchGlobalConversations(silent = false) {
+  if (!silent) {
+    state.globalLoading = state.globalConversations.length === 0;
+    renderContent();
+  }
+  try {
+    const res = await app.callServerTool({
+      name: "app_list_conversations",
+      arguments: { limit: 100 },
+    });
+    const sc = res.structuredContent as unknown as { conversations?: ConversationSummary[] } | undefined;
+    if (sc && Array.isArray(sc.conversations)) {
+      state.globalConversations = sc.conversations;
+    }
+  } catch (err) {
+    if (!silent) {
+      state.error = err instanceof Error ? err.message : String(err);
+    }
+  } finally {
+    state.globalLoading = false;
+    if (state.viewMode === "global") {
+      renderContent();
+    }
+  }
+}
+
 async function fetchContext(silent = false) {
   if (state.inFlight) return;
   if (silent && isInteractingWithSelect()) return;
@@ -429,7 +467,10 @@ function renderShellIfNeeded() {
     btnLive.onclick = () => {
       state.liveEnabled = !state.liveEnabled;
       btnLive.classList.toggle("active", state.liveEnabled);
-      if (state.liveEnabled) fetchContext(true);
+      if (state.liveEnabled) {
+        if (state.viewMode === "global") fetchGlobalConversations(true);
+        else fetchContext(true);
+      }
     };
   }
 
@@ -437,7 +478,8 @@ function renderShellIfNeeded() {
   if (btnRefresh) {
     btnRefresh.onclick = () => {
       state.lastRenderSig = "";
-      fetchContext(false);
+      if (state.viewMode === "global") fetchGlobalConversations(false);
+      else fetchContext(false);
     };
   }
 }
@@ -475,17 +517,14 @@ function renderRecentStrip() {
   if (!strip) return;
 
   const recent = state.conversations.slice(0, 8);
-  if (recent.length === 0) {
-    strip.innerHTML = "";
-    return;
-  }
-
   const activeId =
-    state.analysis?.conversationId ?? (state.followLatest ? recent[0].id : state.selectedId);
+    state.analysis?.conversationId ?? (state.followLatest ? recent[0]?.id : state.selectedId);
+
+  const isGlobal = state.viewMode === "global";
 
   strip.innerHTML = `
     <div class="recent-strip-header">
-      <span>recent conversations</span>
+      <span>${isGlobal ? "all conversations" : "recent conversations"}</span>
       <span class="recent-strip-controls">
         <span class="mode-switch" title="Switch conversation label between first prompt and start time">
           show:
@@ -493,13 +532,17 @@ function renderRecentStrip() {
           <button data-label-mode="time" class="${state.labelMode === "time" ? "active" : ""}">time</button>
         </span>
         <span class="recent-strip-sep">·</span>
-        <span>${state.followLatest ? "auto-follow" : "pinned"}</span>
+        <button id="btn-global" class="btn-global${isGlobal ? " active" : ""}" title="${isGlobal ? "Back to single conversation view" : "Show all conversations from newest with context usage bars"}">global</button>
       </span>
     </div>
-    <div class="recent-chips">
+    ${
+      isGlobal || recent.length === 0
+        ? ""
+        : `<div class="recent-chips">
       ${recent
         .map((c, idx) => {
           const isActive = c.id === activeId;
+          const level = getContextLevel(c.totalContext);
           const primaryLabel = getConvPrimaryLabel(c);
           const subTag = getConvSubagentTag(c);
           const tip = getConvTooltip(c);
@@ -508,7 +551,7 @@ function renderRecentStrip() {
           const recentTime =
             state.labelMode === "time" ? fmtRecentTime(c.updatedAt, startIso) : "";
           return `
-            <button class="recent-chip${isActive ? " active" : ""}${subTag ? " is-subagent" : ""}" data-recent-id="${esc(c.id)}" data-is-first="${idx === 0 ? "1" : "0"}" title="${esc(tip)}">
+            <button class="recent-chip${isActive ? " active" : ""}${subTag ? " is-subagent" : ""}${level ? ` ctx-${level}` : ""}" data-recent-id="${esc(c.id)}" data-is-first="${idx === 0 ? "1" : "0"}" title="${esc(tip)}">
               ${
                 state.labelMode === "time"
                   ? `<span class="recent-chip-head">
@@ -524,15 +567,40 @@ function renderRecentStrip() {
                   : ""
               }
               <span class="recent-chip-meta">
-                <span>${fmtTokens(c.totalContext)}</span>
+                <span class="${level ? `ctx-tok-${level}` : ""}">${fmtTokens(c.totalContext)}</span>
                 <span>${fmtRelTime(c.updatedAt)}</span>
               </span>
             </button>
           `;
         })
         .join("")}
-    </div>
+    </div>`
+    }
   `;
+
+  const btnGlobal = strip.querySelector<HTMLButtonElement>("#btn-global");
+  if (btnGlobal) {
+    btnGlobal.onclick = () => {
+      state.viewMode = state.viewMode === "global" ? "detail" : "global";
+      const topbar = document.querySelector<HTMLElement>(".topbar");
+      if (topbar) {
+        const convSel = document.getElementById("conv-select") as HTMLElement | null;
+        const winSel = document.getElementById("window-select") as HTMLElement | null;
+        if (convSel) convSel.style.display = state.viewMode === "global" ? "none" : "";
+        if (winSel) winSel.style.display = state.viewMode === "global" ? "none" : "";
+      }
+      renderRecentStrip();
+      if (state.viewMode === "global") {
+        if (state.globalConversations.length === 0 && state.conversations.length > 0) {
+          state.globalConversations = state.conversations;
+        }
+        renderContent();
+        fetchGlobalConversations(true);
+      } else {
+        renderContent();
+      }
+    };
+  }
 
   strip.querySelectorAll<HTMLButtonElement>("[data-label-mode]").forEach((btn) => {
     btn.onclick = () => {
@@ -542,6 +610,9 @@ function renderRecentStrip() {
       saveLabelMode(next);
       renderRecentStrip();
       updateTopbarControls();
+      if (state.viewMode === "global") {
+        renderContent();
+      }
     };
   });
 
@@ -563,6 +634,161 @@ function renderRecentStrip() {
       fetchContext(false);
     };
   });
+}
+
+function renderGlobalView(): string {
+  const list =
+    state.globalConversations.length > 0 ? state.globalConversations : state.conversations;
+
+  if (state.globalLoading && list.length === 0) {
+    return `<div class="status-banner">Loading all conversations…</div>`;
+  }
+
+  if (list.length === 0) {
+    return `<div class="status-banner">No Antigravity conversation transcripts found yet.</div>`;
+  }
+
+  const activeId = state.analysis?.conversationId ?? "";
+  const newestId = list[0]?.id ?? "";
+
+  const byId = new Map<string, ConversationSummary>();
+  for (const c of list) {
+    byId.set(c.id, c);
+  }
+
+  // Group subagents under their parent when the parent is present in the list
+  const childrenByParent = new Map<string, ConversationSummary[]>();
+  const roots: ConversationSummary[] = [];
+  for (const c of list) {
+    if (c.parentId && byId.has(c.parentId)) {
+      const arr = childrenByParent.get(c.parentId) || [];
+      arr.push(c);
+      childrenByParent.set(c.parentId, arr);
+    } else {
+      roots.push(c);
+    }
+  }
+
+  // Sort each group's subagents stably by index / start time
+  for (const arr of childrenByParent.values()) {
+    arr.sort(
+      (a, b) =>
+        (a.subagentIndex ?? 0) - (b.subagentIndex ?? 0) ||
+        a.startedAtMs - b.startedAtMs ||
+        a.id.localeCompare(b.id)
+    );
+  }
+
+  // Keep groups ordered by the most recent activity within the parent or its subagents
+  roots.sort((a, b) => {
+    const aMax = Math.max(
+      a.updatedAtMs,
+      ...(childrenByParent.get(a.id) || []).map((ch) => ch.updatedAtMs)
+    );
+    const bMax = Math.max(
+      b.updatedAtMs,
+      ...(childrenByParent.get(b.id) || []).map((ch) => ch.updatedAtMs)
+    );
+    return bMax - aMax;
+  });
+
+  const renderRow = (c: ConversationSummary, isChild: boolean, isOrphanSub = false): string => {
+    const pct = Math.max(0, Math.min(100, c.utilizationPct || 0));
+    const level = getContextLevel(c.totalContext);
+    const fillClass = level;
+    const pctTextClass = level ? `pct-${level}` : "";
+    const subTag = getConvSubagentTag(c);
+    const isActive = c.id === activeId;
+    const isNewest = c.id === newestId;
+    const proj = c.projectName || "unknown";
+    const projClass = c.projectName ? "" : " unknown";
+
+    const convDisplayTitle = c.parentId
+      ? c.parentTitle || c.annotationTitle || c.title
+      : c.annotationTitle || c.title;
+
+    const startIso = getConvStartIso(c);
+    const timeStr =
+      state.labelMode === "time"
+        ? `${fmtRecentTime(c.updatedAt, startIso)} · ${fmtRelTime(c.updatedAt)}`
+        : fmtRelTime(c.updatedAt);
+
+    const fullTip = [
+      c.projectName ? `project: ${c.projectName}` : "project: unknown",
+      getConvTooltip(c),
+      `${fmtTokens(c.totalContext)}/${fmtTokens(c.contextWindow)} (${pct.toFixed(1)}%)`,
+    ].join("\n");
+
+    const rowClasses = [
+      "global-row",
+      isActive ? "is-active" : "",
+      isChild ? "is-tree-child" : "",
+      isOrphanSub ? "is-subagent" : "",
+      level ? `ctx-${level}` : "",
+    ]
+      .filter(Boolean)
+      .join(" ");
+
+    return `
+      <button class="${rowClasses}" data-global-id="${esc(c.id)}" data-is-first="${isNewest ? "1" : "0"}" title="${esc(fullTip)}">
+        <div class="global-row-top">
+          <div class="global-row-left">
+            ${!isChild ? `<span class="global-project${projClass}">${esc(proj)}</span>` : ""}
+            <span class="global-title">${isNewest ? "● " : ""}${esc(isChild ? (c.subagentRole || subTag || convDisplayTitle) : convDisplayTitle)}</span>
+            ${subTag && (!isChild || c.subagentRole) ? `<span class="global-subagent">${esc(subTag)}</span>` : ""}
+          </div>
+          <span class="global-time">${esc(timeStr)}</span>
+        </div>
+        <div class="global-bar-wrap">
+          <div class="global-bar-track">
+            <div class="global-bar-fill${fillClass ? ` ${fillClass}` : ""}" style="width:${pct.toFixed(1)}%"></div>
+          </div>
+          <span class="global-stats">
+            <span class="${pctTextClass}">${fmtTokens(c.totalContext)}</span>/${fmtTokens(c.contextWindow)} <span class="${pctTextClass}">(${pct.toFixed(1)}%)</span>
+          </span>
+        </div>
+      </button>
+    `;
+  };
+
+  const rows = roots
+    .map((root) => {
+      const children = childrenByParent.get(root.id) || [];
+      if (children.length === 0) {
+        return renderRow(root, false, Boolean(root.parentId));
+      }
+      return `
+        <div class="global-group">
+          <div class="global-parent-wrap">
+            ${renderRow(root, false, false)}
+          </div>
+          <div class="global-children">
+            ${children
+              .map(
+                (ch) => `
+                <div class="global-child-item">
+                  ${renderRow(ch, true, false)}
+                </div>`
+              )
+              .join("")}
+          </div>
+        </div>
+      `;
+    })
+    .join("");
+
+  return `
+    <div class="term-panel">
+      <div class="cmd-header">
+        <div class="cmd-line">
+          <span><span class="cmd-prompt">&gt;</span> /global</span>
+          <span class="term-muted">${list.length} ${list.length === 1 ? "conversation" : "conversations"} · newest first</span>
+        </div>
+        <div class="cmd-sub"><span class="tree-branch">└</span>Project · Conversation · Context Fill</div>
+      </div>
+      <div class="global-list">${rows}</div>
+    </div>
+  `;
 }
 
 function renderGlyphGrid(a: ContextAnalysis): string {
@@ -760,6 +986,34 @@ function renderContent() {
   const container = document.getElementById("content-stack");
   if (!container) return;
 
+  if (state.viewMode === "global") {
+    container.innerHTML = renderGlobalView();
+    container.querySelectorAll<HTMLButtonElement>("[data-global-id]").forEach((btn) => {
+      btn.onclick = () => {
+        const id = btn.dataset.globalId;
+        if (!id) return;
+        if (btn.dataset.isFirst === "1") {
+          state.followLatest = true;
+          state.selectedId = "latest";
+        } else {
+          state.followLatest = false;
+          state.selectedId = id;
+        }
+        state.viewMode = "detail";
+        const convSel = document.getElementById("conv-select") as HTMLElement | null;
+        const winSel = document.getElementById("window-select") as HTMLElement | null;
+        if (convSel) convSel.style.display = "";
+        if (winSel) winSel.style.display = "";
+        state.expandedSteps.clear();
+        state.lastRenderSig = "";
+        updateTopbarControls();
+        renderRecentStrip();
+        fetchContext(false);
+      };
+    });
+    return;
+  }
+
   if (state.loading && !state.analysis) {
     container.innerHTML = `<div class="status-banner">Reading transcript…</div>`;
     return;
@@ -776,8 +1030,8 @@ function renderContent() {
     return;
   }
 
-  const pctClass =
-    a.utilizationPct >= 80 ? "pct-danger" : a.utilizationPct >= 60 ? "pct-warn" : "";
+  const ctxLevel = getContextLevel(a.totalContext);
+  const pctClass = ctxLevel ? `pct-${ctxLevel}` : "";
   const freePct = (a.freeTokens / a.contextWindow) * 100;
   const bufPct = (a.autocompactBufferTokens / a.contextWindow) * 100;
 
@@ -817,7 +1071,7 @@ function renderContent() {
           <div class="model-name">${esc(prettifyModelName(a.model))}</div>
           <div class="model-id">${esc(a.model)}</div>
           <div class="token-total">
-            ${fmtTokens(a.totalContext)}/${fmtTokens(a.contextWindow)} tokens
+            <span class="${pctClass}">${fmtTokens(a.totalContext)}</span>/${fmtTokens(a.contextWindow)} tokens
             <span class="${pctClass}">(${a.utilizationPct.toFixed(1)}%)</span>
           </div>
 
@@ -1090,7 +1344,8 @@ async function init() {
 
   setInterval(() => {
     if (state.liveEnabled && !document.hidden) {
-      fetchContext(true);
+      if (state.viewMode === "global") fetchGlobalConversations(true);
+      else fetchContext(true);
     }
   }, 3000);
 }

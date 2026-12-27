@@ -50,6 +50,8 @@ export interface TurnPoint {
 export interface ConversationSummary {
   id: string;
   title: string;
+  annotationTitle?: string;
+  projectName?: string;
   model: string;
   turns: number;
   totalContext: number;
@@ -514,6 +516,170 @@ function loadParentMetaFromDisk(brainDir: string, parentId: string): ParentMeta 
   }
 }
 
+const WORKSPACE_ROOT_NAMES = new Set([
+  "code",
+  "projects",
+  "project",
+  "repos",
+  "repo",
+  "src",
+  "work",
+  "dev",
+  "github",
+  "gitlab",
+  "workspace",
+  "workspaces",
+  "git",
+  "apps",
+]);
+
+const IGNORED_PATH_MARKERS = [
+  "/.gemini/",
+  "/appdata/",
+  "/program files/",
+  "/program files (x86)/",
+  "/windows/",
+  "/node_modules/",
+  "/temp/",
+  "/tmp/",
+  "/.cache/",
+  "/system32/",
+];
+
+const IGNORED_PROJECT_NAMES = new Set([
+  "users",
+  "home",
+  "root",
+  "desktop",
+  "downloads",
+  "documents",
+  "tmp",
+  "temp",
+  "var",
+  "etc",
+  "usr",
+  "opt",
+  "bin",
+]);
+
+function extractProjectFromPath(rawPath: string): string | null {
+  const cleaned = unwrapJsonString(rawPath).trim();
+  if (!cleaned) return null;
+  let norm = cleaned.replace(/\\/g, "/");
+  if (norm.startsWith("file:///")) norm = norm.slice(8);
+  else if (norm.startsWith("file://")) norm = norm.slice(7);
+  try {
+    norm = decodeURIComponent(norm);
+  } catch {
+    // keep as-is
+  }
+  const lower = norm.toLowerCase();
+  if (IGNORED_PATH_MARKERS.some((m) => lower.includes(m))) return null;
+
+  const parts = norm.split("/").filter(Boolean);
+  if (parts.length < 2) return null;
+
+  // Prefer segment immediately after known workspace roots (e.g. G:/code/<proj>/...)
+  for (let i = 0; i < parts.length - 1; i++) {
+    const segLower = parts[i].toLowerCase();
+    if (WORKSPACE_ROOT_NAMES.has(segLower)) {
+      const candidate = parts[i + 1];
+      if (candidate && !IGNORED_PROJECT_NAMES.has(candidate.toLowerCase())) {
+        return candidate;
+      }
+    }
+  }
+
+  // Fallback for Windows drive paths like G:/MyProject/...
+  if (/^[a-zA-Z]:$/.test(parts[0]) && parts.length >= 3) {
+    const candidate = parts[1];
+    if (candidate && !IGNORED_PROJECT_NAMES.has(candidate.toLowerCase())) {
+      return candidate;
+    }
+  }
+
+  // Fallback for POSIX home paths like /home/user/MyProject/...
+  if (
+    (parts[0].toLowerCase() === "home" || parts[0].toLowerCase() === "users") &&
+    parts.length >= 4
+  ) {
+    const candidate = parts[2];
+    if (candidate && !IGNORED_PROJECT_NAMES.has(candidate.toLowerCase())) {
+      return candidate;
+    }
+  }
+
+  return null;
+}
+
+function inferProjectName(entries: RawTranscriptEntry[]): string | undefined {
+  const counts = new Map<string, number>();
+  const pathKeys = [
+    "Path",
+    "path",
+    "TargetFile",
+    "filePath",
+    "Cwd",
+    "cwd",
+    "SearchPath",
+    "DirectoryPath",
+    "Directory",
+    "Workspace",
+  ];
+
+  for (const e of entries) {
+    if (e.type !== "PLANNER_RESPONSE" || !Array.isArray(e.tool_calls)) continue;
+    for (const tc of e.tool_calls) {
+      const args = tc?.args;
+      if (!args) continue;
+      for (const k of pathKeys) {
+        const val = args[k];
+        if (typeof val !== "string") continue;
+        const proj = extractProjectFromPath(val);
+        if (proj) {
+          counts.set(proj, (counts.get(proj) || 0) + 1);
+        }
+      }
+    }
+  }
+
+  let best: string | undefined;
+  let bestCount = 0;
+  for (const [name, count] of counts.entries()) {
+    if (count > bestCount) {
+      best = name;
+      bestCount = count;
+    }
+  }
+  return best;
+}
+
+function readAnnotationTitle(convId: string): string | undefined {
+  if (!UUID_RE.test(convId)) return undefined;
+  const safeId = path.basename(convId);
+  const annFile = path.join(
+    os.homedir(),
+    ".gemini",
+    "antigravity",
+    "annotations",
+    `${safeId}.pbtxt`
+  );
+  if (!fs.existsSync(annFile)) return undefined;
+  try {
+    const raw = fs.readFileSync(annFile, "utf8");
+    const m = raw.match(/\btitle\s*:\s*"((?:\\.|[^"\\])*)"/);
+    if (!m) return undefined;
+    const unescaped = m[1]
+      .replace(/\\"/g, '"')
+      .replace(/\\n/g, " ")
+      .replace(/\\\\/g, "\\")
+      .trim();
+    return unescaped || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 export function listConversations(limit = 30): ConversationSummary[] {
   const brainDir = getBrainDir();
   if (!fs.existsSync(brainDir)) return [];
@@ -565,13 +731,17 @@ export function listConversations(limit = 30): ConversationSummary[] {
       const { parentId, subagentRole } =
         title === "Untitled conversation" ? extractSubagentInfo(c.id, entries) : {};
       const spawnedChildren = extractSpawnedChildren(entries);
+      const projectName = inferProjectName(entries);
+      const annotationTitle = readAnnotationTitle(c.id);
 
-      parentMetaCache.set(c.id, { title, startedAt, spawnedChildren });
+      parentMetaCache.set(c.id, { title: annotationTitle || title, startedAt, spawnedChildren });
 
       const contextWindow = inferContextWindow(model);
       results.push({
         id: c.id,
         title,
+        ...(annotationTitle ? { annotationTitle } : {}),
+        ...(projectName ? { projectName } : {}),
         model,
         turns,
         totalContext,

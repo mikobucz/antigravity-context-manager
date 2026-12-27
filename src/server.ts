@@ -181,7 +181,7 @@ server.registerTool(
     title: "List Conversations (App Only)",
     description: "App-only tool to list recent Antigravity conversations.",
     inputSchema: {
-      limit: z.number().int().min(1).max(100).optional(),
+      limit: z.number().int().min(1).max(200).optional(),
     },
     _meta: {
       ui: {
