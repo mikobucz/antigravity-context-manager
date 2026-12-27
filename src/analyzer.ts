@@ -27,6 +27,7 @@ export interface ContextHogItem {
   label: string;
   detail?: string;
   filePath?: string;
+  readRange?: string;
   tokens: number;
   pctOfContext: number;
   chars: number;
@@ -83,6 +84,7 @@ export interface EnvironmentStats {
 export interface ContextAnalysis {
   conversationId: string;
   title: string;
+  annotationTitle?: string;
   model: string;
   startedAt: string;
   updatedAt: string;
@@ -348,6 +350,7 @@ function describeToolCall(tc: RawToolCall | undefined): {
   label: string;
   detail?: string;
   filePath?: string;
+  readRange?: string;
 } {
   const toolName = tc?.name || "tool";
   const args = tc?.args || {};
@@ -356,7 +359,13 @@ function describeToolCall(tc: RawToolCall | undefined): {
   if (rawPath) {
     const filePath = unwrapJsonString(rawPath);
     const base = path.basename(filePath) || filePath;
-    return { toolName, label: base, detail: filePath, filePath };
+    const startLine = args.StartLine ?? args.startLine;
+    const endLine = args.EndLine ?? args.endLine;
+    const readRange =
+      startLine != null || endLine != null
+        ? `${startLine ?? ""}-${endLine ?? ""}`
+        : undefined;
+    return { toolName, label: base, detail: filePath, filePath, readRange };
   }
 
   if (args.toolSummary) {
@@ -491,6 +500,30 @@ interface ParentMeta {
   spawnedChildren: Map<string, SpawnedChildInfo>;
 }
 
+interface CachedConvSummary {
+  filePath: string;
+  mtimeMs: number;
+  size: number;
+  summary: ConversationSummary;
+  parentMeta: ParentMeta;
+}
+
+interface CachedParentMeta {
+  filePath: string;
+  mtimeMs: number;
+  size: number;
+  meta: ParentMeta;
+}
+
+interface CachedAnnotation {
+  mtimeMs: number;
+  title?: string;
+}
+
+const convSummaryCache = new Map<string, CachedConvSummary>();
+const diskParentMetaCache = new Map<string, CachedParentMeta>();
+const annotationCache = new Map<string, CachedAnnotation>();
+
 function loadParentMetaFromDisk(brainDir: string, parentId: string): ParentMeta | null {
   if (!UUID_RE.test(parentId)) return null;
   const safeId = path.basename(parentId);
@@ -498,6 +531,15 @@ function loadParentMetaFromDisk(brainDir: string, parentId: string): ParentMeta 
   if (!tf) return null;
   try {
     const stat = fs.statSync(tf);
+    const cached = diskParentMetaCache.get(safeId);
+    if (
+      cached &&
+      cached.filePath === tf &&
+      cached.mtimeMs === stat.mtimeMs &&
+      cached.size === stat.size
+    ) {
+      return cached.meta;
+    }
     const entries = parseJsonlFile(tf);
     let title = "Untitled conversation";
     for (const e of entries) {
@@ -511,7 +553,9 @@ function loadParentMetaFromDisk(brainDir: string, parentId: string): ParentMeta 
     }
     const { startedAt } = extractStartedAt(entries, stat.mtimeMs);
     const spawnedChildren = extractSpawnedChildren(entries);
-    return { title, startedAt, spawnedChildren };
+    const meta: ParentMeta = { title, startedAt, spawnedChildren };
+    diskParentMetaCache.set(safeId, { filePath: tf, mtimeMs: stat.mtimeMs, size: stat.size, meta });
+    return meta;
   } catch {
     return null;
   }
@@ -665,17 +709,29 @@ function readAnnotationTitle(convId: string): string | undefined {
     "annotations",
     `${safeId}.pbtxt`
   );
-  if (!fs.existsSync(annFile)) return undefined;
+  if (!fs.existsSync(annFile)) {
+    annotationCache.delete(safeId);
+    return undefined;
+  }
   try {
+    const stat = fs.statSync(annFile);
+    const cached = annotationCache.get(safeId);
+    if (cached && cached.mtimeMs === stat.mtimeMs) {
+      return cached.title;
+    }
     const raw = fs.readFileSync(annFile, "utf8");
     const m = raw.match(/\btitle\s*:\s*"((?:\\.|[^"\\])*)"/);
-    if (!m) return undefined;
-    const unescaped = m[1]
-      .replace(/\\"/g, '"')
-      .replace(/\\n/g, " ")
-      .replace(/\\\\/g, "\\")
-      .trim();
-    return unescaped || undefined;
+    let title: string | undefined;
+    if (m) {
+      const unescaped = m[1]
+        .replace(/\\"/g, '"')
+        .replace(/\\n/g, " ")
+        .replace(/\\\\/g, "\\")
+        .trim();
+      title = unescaped || undefined;
+    }
+    annotationCache.set(safeId, { mtimeMs: stat.mtimeMs, title });
+    return title;
   } catch {
     return undefined;
   }
@@ -709,6 +765,27 @@ export function listConversations(limit = 30): ConversationSummary[] {
 
   for (const c of selected) {
     try {
+      const annotationTitle = readAnnotationTitle(c.id);
+      const cached = convSummaryCache.get(c.id);
+      if (
+        cached &&
+        cached.filePath === c.filePath &&
+        cached.mtimeMs === c.mtimeMs &&
+        cached.size === c.size
+      ) {
+        // Clone so parent enrichment below doesn't mutate cache entries across calls
+        const cloned: ConversationSummary = { ...cached.summary };
+        if (annotationTitle) cloned.annotationTitle = annotationTitle;
+        else delete cloned.annotationTitle;
+        const pMeta: ParentMeta = {
+          ...cached.parentMeta,
+          title: annotationTitle || cached.summary.title,
+        };
+        parentMetaCache.set(c.id, pMeta);
+        results.push(cloned);
+        continue;
+      }
+
       const entries = parseJsonlFile(c.filePath);
       let title = "Untitled conversation";
       let model = "unknown";
@@ -733,9 +810,9 @@ export function listConversations(limit = 30): ConversationSummary[] {
         title === "Untitled conversation" ? extractSubagentInfo(c.id, entries) : {};
       const spawnedChildren = extractSpawnedChildren(entries);
       const projectName = inferProjectName(entries);
-      const annotationTitle = readAnnotationTitle(c.id);
 
-      parentMetaCache.set(c.id, { title: annotationTitle || title, startedAt, spawnedChildren });
+      const pMeta: ParentMeta = { title: annotationTitle || title, startedAt, spawnedChildren };
+      parentMetaCache.set(c.id, pMeta);
 
       const lastEntry = entries.length > 0 ? entries[entries.length - 1] : undefined;
       let awaitingAgent = false;
@@ -753,7 +830,7 @@ export function listConversations(limit = 30): ConversationSummary[] {
       }
 
       const contextWindow = inferContextWindow(model);
-      results.push({
+      const summary: ConversationSummary = {
         id: c.id,
         title,
         ...(annotationTitle ? { annotationTitle } : {}),
@@ -771,7 +848,15 @@ export function listConversations(limit = 30): ConversationSummary[] {
         awaitingAgent,
         ...(parentId ? { parentId } : {}),
         ...(subagentRole ? { subagentRole } : {}),
+      };
+      convSummaryCache.set(c.id, {
+        filePath: c.filePath,
+        mtimeMs: c.mtimeMs,
+        size: c.size,
+        summary,
+        parentMeta: pMeta,
       });
+      results.push({ ...summary });
     } catch {
       // Skip malformed conversation
     }
@@ -859,21 +944,24 @@ function buildRecommendations(inp: RecommendationInput): {
 
   const outputs = inp.items.filter((i) => i.category === "tool_outputs");
 
-  // 1. Same file read multiple times: older copies are redundant.
-  const byFile = new Map<string, ContextHogItem[]>();
+  // 1. Same file (and same line range) read multiple times: older copies are redundant.
+  const READ_TOOL_RE = /^(read|view|get|open|cat)_?(file|resource)?$/i;
+  const byFile = new Map<string, { filePath: string; items: ContextHogItem[] }>();
   for (const it of outputs) {
     if (!it.filePath || it.tokens < 300) continue;
-    const list = byFile.get(it.filePath) || [];
-    list.push(it);
-    byFile.set(it.filePath, list);
+    if (!it.toolName || !READ_TOOL_RE.test(it.toolName)) continue;
+    const readKey = `${it.filePath}#${it.readRange || "full"}`;
+    const entry = byFile.get(readKey) || { filePath: it.filePath, items: [] };
+    entry.items.push(it);
+    byFile.set(readKey, entry);
   }
   const dupGroups: Array<{ file: string; copies: number; wasted: number; stale: ContextHogItem[] }> = [];
-  for (const [file, list] of byFile) {
+  for (const { filePath, items: list } of byFile.values()) {
     if (list.length < 2) continue;
     const sorted = [...list].sort((a, b) => a.stepIndex - b.stepIndex);
     const stale = sorted.slice(0, -1);
     const wasted = stale.reduce((s, i) => s + i.tokens, 0);
-    dupGroups.push({ file, copies: list.length, wasted, stale });
+    dupGroups.push({ file: filePath, copies: list.length, wasted, stale });
     for (const s of stale) claim(key(s), s.tokens);
   }
   if (dupGroups.length > 0) {
@@ -893,7 +981,6 @@ function buildRecommendations(inp: RecommendationInput): {
         tokens: g.wasted,
       })),
     });
-    for (const g of dupGroups) for (const s of g.stale) claim(key(s), s.tokens);
   }
 
   // 2. Oversized single tool outputs.
@@ -1052,6 +1139,9 @@ export function analyzeConversation(
 
   // Prevent path traversal
   const safeId = path.basename(targetId);
+  if (!safeId || safeId === "." || safeId === ".." || safeId !== targetId) {
+    throw new Error(`Invalid conversation id: ${targetId}`);
+  }
   const convDir = path.join(brainDir, safeId);
   const tf = findTranscriptPath(convDir);
   if (!tf) {
@@ -1151,6 +1241,7 @@ export function analyzeConversation(
     label: string;
     detail?: string;
     filePath?: string;
+    readRange?: string;
     rawTokens: number;
     chars: number;
     preview: string;
@@ -1218,6 +1309,7 @@ export function analyzeConversation(
               label: desc.label,
               detail: desc.detail,
               filePath: desc.filePath,
+              readRange: desc.readRange,
               rawTokens: estimateTokens(serialized),
               chars: serialized.length,
               preview: truncate(serialized, 500),
@@ -1237,6 +1329,7 @@ export function analyzeConversation(
           label: desc.label,
           detail: desc.detail,
           filePath: desc.filePath,
+          readRange: desc.readRange,
           rawTokens: estimateTokens(e.content),
           chars: e.content.length,
           preview: truncate(e.content.trim(), 500),
@@ -1282,6 +1375,7 @@ export function analyzeConversation(
       label: it.label,
       detail: it.detail,
       filePath: it.filePath,
+      ...(it.readRange ? { readRange: it.readRange } : {}),
       tokens,
       pctOfContext: latestTotalContext > 0 ? (tokens / latestTotalContext) * 100 : 0,
       chars: it.chars,
@@ -1330,7 +1424,17 @@ export function analyzeConversation(
   });
 
   calibratedItems.sort((a, b) => b.tokens - a.tokens);
-  const topHogs = calibratedItems.slice(0, 25);
+  // Keep global top 25 plus top 15 per category so category filters always show items
+  const selectedHogs = new Set<ContextHogItem>(calibratedItems.slice(0, 25));
+  const perCatCount = new Map<string, number>();
+  for (const item of calibratedItems) {
+    const c = perCatCount.get(item.category) || 0;
+    if (c < 15) {
+      selectedHogs.add(item);
+      perCatCount.set(item.category, c + 1);
+    }
+  }
+  const topHogs = Array.from(selectedHogs).sort((a, b) => b.tokens - a.tokens);
 
   const toolSummaryByName = Array.from(toolMap.entries())
     .map(([name, info]) => ({
@@ -1387,9 +1491,12 @@ export function analyzeConversation(
     }
   }
 
+  const annotationTitle = readAnnotationTitle(safeId);
+
   return {
     conversationId: safeId,
     title,
+    ...(annotationTitle ? { annotationTitle } : {}),
     model,
     startedAt,
     updatedAt: stat.mtime.toISOString(),

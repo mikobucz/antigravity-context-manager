@@ -15,11 +15,19 @@ const APP_MIME = "text/html;profile=mcp-app";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
+function escHtml(s: string): string {
+  return s
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
 function readAppHtml(): string {
   const htmlPath =
     process.env.CONTEXT_INSPECTOR_HTML || path.join(__dirname, "app.html");
   if (!fs.existsSync(htmlPath)) {
-    return `<!doctype html><html><body style="font-family:system-ui;padding:16px"><h3>Context Inspector UI missing</h3><p>Expected bundled HTML at <code>${htmlPath}</code>.</p></body></html>`;
+    return `<!doctype html><html><body style="font-family:system-ui;padding:16px"><h3>Context Inspector UI missing</h3><p>Expected bundled HTML at <code>${escHtml(htmlPath)}</code>.</p></body></html>`;
   }
   return fs.readFileSync(htmlPath, "utf8");
 }

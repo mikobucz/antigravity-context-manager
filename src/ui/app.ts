@@ -108,10 +108,12 @@ const state = {
   expandedSteps: new Set<string>(),
   expandedRecs: new Set<string>(),
   inFlight: false,
+  globalInFlight: false,
   canMessage: false,
   canUpdateContext: false,
   toast: null as string | null,
   lastRenderSig: "",
+  lastStripRefreshMs: 0,
   selectOpen: false,
 };
 
@@ -284,13 +286,16 @@ function prettifyModelName(model: string): string {
 
 function toFileUri(filePath: string): string {
   const normalized = filePath.replace(/\\/g, "/");
+  const encodePath = (p: string) => p.split("/").map(encodeURIComponent).join("/");
   if (/^[a-zA-Z]:\//.test(normalized)) {
-    return `file:///${encodeURI(normalized)}`;
+    const drive = normalized.slice(0, 2);
+    const rest = normalized.slice(2);
+    return `file:///${drive}${encodePath(rest)}`;
   }
   if (normalized.startsWith("/")) {
-    return `file://${encodeURI(normalized)}`;
+    return `file://${encodePath(normalized)}`;
   }
-  return `file:///${encodeURI(normalized)}`;
+  return `file:///${encodePath(normalized)}`;
 }
 
 function buildTextReport(a: ContextAnalysis): string {
@@ -355,6 +360,16 @@ function applyPayload(payload: Payload | undefined, isBackgroundPoll = false) {
 
   const sig = computeSignature(payload);
   if (isBackgroundPoll && sig === state.lastRenderSig) {
+    if (
+      state.viewMode === "detail" &&
+      !isInteractingWithSelect() &&
+      Date.now() - state.lastStripRefreshMs >= 15_000
+    ) {
+      if (Array.isArray(payload.conversations)) {
+        state.conversations = payload.conversations;
+      }
+      renderRecentStrip();
+    }
     return;
   }
   state.lastRenderSig = sig;
@@ -372,6 +387,8 @@ function applyPayload(payload: Payload | undefined, isBackgroundPoll = false) {
 }
 
 async function fetchGlobalConversations(silent = false) {
+  if (state.globalInFlight) return;
+  state.globalInFlight = true;
   if (!silent) {
     state.globalLoading = state.globalConversations.length === 0;
     renderContent();
@@ -390,6 +407,7 @@ async function fetchGlobalConversations(silent = false) {
       state.error = err instanceof Error ? err.message : String(err);
     }
   } finally {
+    state.globalInFlight = false;
     state.globalLoading = false;
     if (state.viewMode === "global") {
       renderContent();
@@ -543,7 +561,17 @@ function renderShellIfNeeded() {
   }
 }
 
+function syncTopbarVisibility() {
+  const convSel = document.getElementById("conv-select") as HTMLElement | null;
+  const winSel = document.getElementById("window-select") as HTMLElement | null;
+  const hidden = state.viewMode === "global" ? "none" : "";
+  if (convSel) convSel.style.display = hidden;
+  if (winSel) winSel.style.display = hidden;
+}
+
 function updateTopbarControls() {
+  syncTopbarVisibility();
+
   const btnLive = document.getElementById("btn-live");
   if (btnLive) {
     btnLive.classList.toggle("active", state.liveEnabled);
@@ -558,22 +586,33 @@ function updateTopbarControls() {
   if (!convSelect || isInteractingWithSelect()) return;
 
   const targetVal = state.followLatest ? "latest" : state.selectedId;
-  const optionsHtml = [
-    `<option value="latest">● auto-follow latest</option>`,
-    ...state.conversations.map((c) => {
-      const displayName = getConvSelectLabel(c);
-      const label = `${displayName} (${fmtTokens(c.totalContext)} · ${fmtRelTime(c.updatedAt)})`;
-      return `<option value="${esc(c.id)}">${esc(label)}</option>`;
-    }),
-  ].join("");
+  const options = state.conversations.map((c) => {
+    const displayName = getConvSelectLabel(c);
+    const label = `${displayName} (${fmtTokens(c.totalContext)} · ${fmtRelTime(c.updatedAt)})`;
+    return `<option value="${esc(c.id)}">${esc(label)}</option>`;
+  });
 
-  convSelect.innerHTML = optionsHtml;
+  if (
+    targetVal !== "latest" &&
+    !state.conversations.some((c) => c.id === targetVal) &&
+    state.analysis &&
+    state.analysis.conversationId === targetVal
+  ) {
+    const a = state.analysis;
+    const title = a.annotationTitle || a.title;
+    options.push(
+      `<option value="${esc(a.conversationId)}">${esc(`${title} (${fmtTokens(a.totalContext)} · ${fmtRelTime(a.updatedAt)})`)}</option>`
+    );
+  }
+
+  convSelect.innerHTML = [`<option value="latest">● auto-follow latest</option>`, ...options].join("");
   convSelect.value = targetVal;
 }
 
 function renderRecentStrip() {
   const strip = document.getElementById("recent-strip");
   if (!strip) return;
+  state.lastStripRefreshMs = Date.now();
 
   const recent = state.conversations.slice(0, 8);
   const activeId =
@@ -745,13 +784,7 @@ function renderRecentStrip() {
   if (btnGlobal) {
     btnGlobal.onclick = () => {
       state.viewMode = state.viewMode === "global" ? "detail" : "global";
-      const topbar = document.querySelector<HTMLElement>(".topbar");
-      if (topbar) {
-        const convSel = document.getElementById("conv-select") as HTMLElement | null;
-        const winSel = document.getElementById("window-select") as HTMLElement | null;
-        if (convSel) convSel.style.display = state.viewMode === "global" ? "none" : "";
-        if (winSel) winSel.style.display = state.viewMode === "global" ? "none" : "";
-      }
+      syncTopbarVisibility();
       renderRecentStrip();
       if (state.viewMode === "global") {
         if (state.globalConversations.length === 0 && state.conversations.length > 0) {
@@ -1149,8 +1182,8 @@ function renderMiniChart(a: ContextAnalysis): string {
   `;
 }
 
-function renderHogRow(h: ContextHogItem, idx: number): string {
-  const key = `${h.stepIndex}-${h.category}-${idx}`;
+function renderHogRow(h: ContextHogItem): string {
+  const key = `${h.stepIndex}|${h.category}|${h.toolName || ""}|${h.label}|${h.chars}`;
   const expanded = state.expandedSteps.has(key);
   const tag = h.toolName || h.category;
   return `
@@ -1175,12 +1208,14 @@ function renderHogRow(h: ContextHogItem, idx: number): string {
 
 function renderRecommendations(a: ContextAnalysis): string {
   const recs = a.recommendations || [];
+  const rawSum = recs.reduce((s, r) => s + r.savingsTokens, 0);
+  const overlapNote = rawSum > a.reclaimableTokens + 100 ? " · overlaps deduped" : "";
   const header = `
     <div class="term-section-title">
       Recommendations
       <span class="term-muted">· ${
         a.reclaimableTokens > 0
-          ? `could free ~${fmtTokens(a.reclaimableTokens)} (${a.reclaimablePct.toFixed(0)}% of active) · heuristic estimate`
+          ? `could free ~${fmtTokens(a.reclaimableTokens)} (${a.reclaimablePct.toFixed(0)}% of active)${overlapNote} · heuristic`
           : "heuristic estimates"
       }</span>
     </div>`;
@@ -1242,10 +1277,7 @@ function renderContent() {
           state.selectedId = id;
         }
         state.viewMode = "detail";
-        const convSel = document.getElementById("conv-select") as HTMLElement | null;
-        const winSel = document.getElementById("window-select") as HTMLElement | null;
-        if (convSel) convSel.style.display = "";
-        if (winSel) winSel.style.display = "";
+        syncTopbarVisibility();
         state.expandedSteps.clear();
         state.lastRenderSig = "";
         updateTopbarControls();
@@ -1390,7 +1422,7 @@ function renderContent() {
         <div class="hog-tree">
           ${
             visibleHogs.length > 0
-              ? visibleHogs.map((h, i) => renderHogRow(h, i)).join("")
+              ? visibleHogs.map((h) => renderHogRow(h)).join("")
               : `<div class="term-subline"><span class="tree-branch">└</span>no items in this category</div>`
           }
         </div>
