@@ -273,6 +273,7 @@ html, body {
 /* Last child stops the trunk at the horizontal branch */
 .global-child-item:last-child::before {
   bottom: 50%;
+  border-bottom-left-radius: 4px;
 }
 
 /* Subtle horizontal branch connecting trunk to child row */
@@ -284,10 +285,6 @@ html, body {
   width: 12px;
   height: 1.5px;
   background: rgba(192, 132, 252, 0.32);
-}
-
-.global-child-item:last-child::before {
-  border-bottom-left-radius: 4px;
 }
 
 .global-row {

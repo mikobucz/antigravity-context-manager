@@ -55,7 +55,7 @@ function buildPayload(conversationId?: string, windowOverride?: number) {
 const server = new McpServer(
   {
     name: "context-inspector",
-    version: "1.0.0",
+    version: "1.1.0",
   },
   {
     capabilities: {

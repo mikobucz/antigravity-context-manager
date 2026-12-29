@@ -1,7 +1,7 @@
 {
   "name": "context-inspector",
   "displayName": "Context Inspector",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Live Claude-style context window inspector for Antigravity conversations: exact token usage, cache hit rate, category breakdown, growth chart, and top context hogs.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [

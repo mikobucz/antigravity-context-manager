@@ -1,7 +1,7 @@
 {
   "name": "antigravity-context-inspector",
-  "version": "1.0.0",
-  "description": "Claude-style context window inspector MCP App plugin for Antigravity",
+  "version": "1.1.0",
+  "description": "See what is inside your agent's context window: an Antigravity side-pane plugin (MCP App)",
   "license": "MIT",
   "type": "module",
   "engines": {
@@ -23,5 +23,17 @@
     "@types/node": "^22.0.0",
     "esbuild": "^0.25.0",
     "typescript": "^5.8.0"
-  }
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/mikobucz/antigravity-context-manager.git"
+  },
+  "keywords": [
+    "antigravity",
+    "mcp",
+    "mcp-app",
+    "context-window",
+    "tokens",
+    "observability"
+  ]
 }
